@@ -1,25 +1,46 @@
-const CACHE = 'misfinanzas-v1';
+// Cambia VERSION en cada publicación para que los teléfonos reciban la nueva versión.
+const VERSION = 'misfinanzas-v2.0.0';
 const ASSETS = [
-  './', './index.html', './styles.css', './app.js', './db.js', './manifest.json',
-  'https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap',
-  'https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js',
-  'https://unpkg.com/lucide@0.378.0/dist/umd/lucide.min.js'
+  './', './index.html', './styles.css', './app.js', './db.js', './config.js', './manifest.json',
+  './icon-192.png', './icon-512.png', './icon-512-maskable.png',
+  './vendor/chart.umd.js', './vendor/lucide.min.js', './vendor/supabase.js'
 ];
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).catch(() => {}));
+  e.waitUntil(caches.open(VERSION).then(c => c.addAll(ASSETS)));
   self.skipWaiting();
 });
 
 self.addEventListener('activate', e => {
   e.waitUntil(caches.keys().then(keys =>
-    Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k)))
-  ));
-  self.clients.claim();
+    Promise.all(keys.filter(k => k !== VERSION).map(k => caches.delete(k)))
+  ).then(() => self.clients.claim()));
 });
 
+// Archivos de la app: primero la red (para recibir cambios) y, sin conexión, la copia guardada.
+// Fuentes de Google: primero la copia. Supabase y lo demás: directo a la red, sin guardar.
 self.addEventListener('fetch', e => {
-  e.respondWith(
-    caches.match(e.request).then(cached => cached || fetch(e.request).catch(() => cached))
-  );
+  const req = e.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin === location.origin) {
+    e.respondWith(
+      fetch(req).then(res => {
+        if (res.ok) { const copy = res.clone(); caches.open(VERSION).then(c => c.put(req, copy)); }
+        return res;
+      }).catch(() => caches.match(req, { ignoreSearch: true }).then(r => r || caches.match('./index.html')))
+    );
+  } else if (/fonts\.(googleapis|gstatic)\.com$/.test(url.hostname)) {
+    e.respondWith(caches.match(req).then(r => r || fetch(req).then(res => {
+      const copy = res.clone(); caches.open(VERSION).then(c => c.put(req, copy)); return res;
+    })));
+  }
+});
+
+self.addEventListener('notificationclick', e => {
+  e.notification.close();
+  e.waitUntil(self.clients.matchAll({ type: 'window' }).then(list => {
+    for (const c of list) if ('focus' in c) return c.focus();
+    return self.clients.openWindow('./');
+  }));
 });

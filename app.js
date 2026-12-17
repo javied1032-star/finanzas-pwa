@@ -1,4 +1,4 @@
-// ── STATE ──────────────────────────────────────────────────────
+// ── ESTADO ─────────────────────────────────────────────────────
 let DB = { ingresos:[], gastos:[], ahorros:[], inversiones:[], creditos:[], pagos_programados:[] };
 let charts = {};
 let navMonth = new Date();
@@ -6,22 +6,52 @@ let currentView = 'dashboard';
 let movTab = 'all';
 let editId = null;
 let editSection = null;
+let started = false;
+const DIAS_AVISO = 7;
 
-// ── INIT ───────────────────────────────────────────────────────
+// ── INICIO ─────────────────────────────────────────────────────
 window.addEventListener('DOMContentLoaded', async () => {
-  DB = await DB_API.loadAllData();
   setupNav();
-  render('dashboard');
   lucide.createIcons();
+  if (DB_API.enabled) {
+    DB_API.onSync(renderSyncBadge);
+    DB_API.client.auth.onAuthStateChange((ev) => { if (ev === 'SIGNED_OUT') showLogin(); });
+    const user = await DB_API.currentUser();
+    if (!user) { showLogin(); return; }
+  }
+  await start();
 });
+
+async function start() {
+  hideLogin();
+  DB = await DB_API.loadAllData();
+  render(currentView);
+  renderSyncBadge();
+  if (!started && DB_API.enabled) {
+    window.addEventListener('online', syncAndRefresh);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') { syncAndRefresh(); notificarPendientes(); }
+    });
+  }
+  started = true;
+  notificarPendientes();
+  if (DB_API.enabled) await syncAndRefresh();
+}
+
+async function syncAndRefresh() {
+  const r = await DB_API.sync();
+  if (r && r.changed) await reload();
+  notificarPendientes();
+}
+
+async function reload() {
+  DB = await DB_API.loadAllData();
+  if (document.getElementById('overlay').classList.contains('hidden')) render(currentView);
+}
 
 function setupNav() {
   document.querySelectorAll('.bn-item').forEach(a => {
-    a.addEventListener('click', () => {
-      document.querySelectorAll('.bn-item').forEach(x => x.classList.remove('active'));
-      a.classList.add('active');
-      render(a.dataset.view);
-    });
+    a.addEventListener('click', () => navigate(a.dataset.view));
   });
 }
 
@@ -41,75 +71,193 @@ function navigate(view) {
   render(view);
 }
 
-// ── DB HELPERS ─────────────────────────────────────────────────
-async function dbPut(section, data) {
-  if (!data.id) data.id = crypto.randomUUID();
-  await DB_API.put(section, data);
-  DB = await DB_API.loadAllData();
+// ── INICIO DE SESIÓN ───────────────────────────────────────────
+function showLogin(msg = '') {
+  const el = document.getElementById('login');
+  el.classList.remove('hidden');
+  el.innerHTML = `
+    <div class="login-card">
+      <div class="login-logo">💰</div>
+      <div class="login-title">MisFinanzas</div>
+      <div class="login-sub">Entra para ver tus datos en todos tus dispositivos</div>
+      <form id="login-form" onsubmit="doLogin(event)">
+        <div class="form-group"><label class="form-label">Correo</label>
+          <input type="email" name="email" class="form-control" autocomplete="email" required></div>
+        <div class="form-group"><label class="form-label">Contraseña</label>
+          <input type="password" name="password" class="form-control" autocomplete="current-password" minlength="6" required></div>
+        <div id="login-msg" class="login-msg">${esc(msg)}</div>
+        <button type="submit" class="btn btn-blue btn-full" data-mode="in">Entrar</button>
+        <button type="submit" class="btn btn-gray btn-full" data-mode="up" style="margin-top:8px">Crear cuenta</button>
+      </form>
+    </div>`;
+  document.querySelectorAll('#login-form button').forEach(b => b.addEventListener('click', () => { document.getElementById('login-form').dataset.mode = b.dataset.mode; }));
 }
-async function dbUpdate(section, id, changes) {
-  const existing = (DB[section]||[]).find(r=>r.id===id);
-  if (!existing) return;
-  await DB_API.put(section, { ...existing, ...changes });
-  DB = await DB_API.loadAllData();
-}
-async function dbDelete(section, id) {
-  await DB_API.remove(section, id);
-  DB = await DB_API.loadAllData();
+function hideLogin() { document.getElementById('login').classList.add('hidden'); }
+
+async function doLogin(e) {
+  e.preventDefault();
+  const f = e.target, mode = f.dataset.mode || 'in';
+  const email = f.email.value.trim(), password = f.password.value;
+  const msg = document.getElementById('login-msg');
+  f.querySelectorAll('button').forEach(b => b.disabled = true);
+  msg.textContent = mode === 'in' ? 'Entrando…' : 'Creando cuenta…';
+  try {
+    if (mode === 'in') {
+      await DB_API.signIn(email, password);
+      await start();
+    } else {
+      const r = await DB_API.signUp(email, password);
+      if (r.session) await start();
+      else msg.textContent = '✅ Cuenta creada. Revisa tu correo y abre el enlace de confirmación; luego vuelve y pulsa Entrar.';
+    }
+  } catch (err) {
+    const m = err.message || String(err);
+    msg.textContent = /Invalid login/i.test(m) ? 'Correo o contraseña incorrectos.'
+      : /not confirmed/i.test(m) ? 'Falta confirmar el correo: abre el enlace que te llegó.'
+      : /already registered/i.test(m) ? 'Ese correo ya tiene cuenta: pulsa Entrar.'
+      : 'Error: ' + m;
+  } finally {
+    f.querySelectorAll('button').forEach(b => b.disabled = false);
+  }
 }
 
-// ── FORMATTERS ─────────────────────────────────────────────────
+function renderSyncBadge() {
+  const el = document.getElementById('sync-dot');
+  if (!el) return;
+  const s = DB_API.syncState.status;
+  el.className = 'sync-dot ' + s;
+  el.title = { local:'Solo en este dispositivo', idle:'Sin sincronizar', syncing:'Sincronizando…',
+    ok:'Sincronizado', error:'Error al sincronizar', offline:'Sin conexión: se sincroniza al volver' }[s] || '';
+}
+
+// ── FECHAS Y FORMATO ───────────────────────────────────────────
 function fmt(n) {
   return '$' + new Intl.NumberFormat('es-CO', { maximumFractionDigits:0 }).format(parseFloat(n)||0);
 }
 function fmtDate(d) {
   if (!d) return '—';
-  return new Date(d+'T12:00:00').toLocaleDateString('es-CO',{day:'numeric',month:'short',year:'numeric'});
+  return parseLocal(d).toLocaleDateString('es-CO',{day:'numeric',month:'short',year:'numeric'});
 }
 function fmtDateShort(d) {
   if (!d) return '—';
-  return new Date(d+'T12:00:00').toLocaleDateString('es-CO',{day:'numeric',month:'short'});
+  return parseLocal(d).toLocaleDateString('es-CO',{day:'numeric',month:'short'});
 }
 function sum(arr, field) { return arr.reduce((a,r)=>a+(parseFloat(r[field])||0),0); }
 function monthKey(d) { return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`; }
 function monthLabel(d) { return d.toLocaleDateString('es-CO',{month:'long',year:'numeric'}); }
+// Fechas siempre en hora local (no UTC): toISOString() da el día siguiente después de las 7 pm en Colombia
+function isoLocal(d) {
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+}
+function hoyLocal() { return isoLocal(new Date()); }
+function parseLocal(s) { const [y,m,d]=String(s).slice(0,10).split('-').map(Number); return new Date(y,(m||1)-1,d||1); }
 function daysUntil(s) {
   if (!s) return null;
-  return Math.ceil((new Date(s+'T12:00:00')-new Date())/86400000);
+  return Math.round((parseLocal(s)-parseLocal(hoyLocal()))/86400000);
 }
-function nextMonthDate(dateStr) {
+// Suma meses sin desbordarse: 31 ene + 1 mes = 28/29 feb. diaAncla conserva el día original (31) en los meses siguientes.
+function addMonths(dateStr, n, diaAncla) {
   if (!dateStr) return null;
-  const d = new Date(dateStr+'T12:00:00');
-  d.setMonth(d.getMonth()+1);
-  return d.toISOString().slice(0,10);
+  const d=parseLocal(dateStr);
+  const dia=parseInt(diaAncla)||d.getDate();
+  const y=d.getFullYear(), m=d.getMonth()+n;
+  const ultimo=new Date(y,m+1,0).getDate();
+  return isoLocal(new Date(y,m,Math.min(dia,ultimo)));
+}
+function addDays(dateStr, n) { const d=parseLocal(dateStr); d.setDate(d.getDate()+n); return isoLocal(d); }
+function diaDe(dateStr) { return dateStr ? parseLocal(dateStr).getDate() : null; }
+
+const RECURRENCIAS=['Única vez','Semanal','Quincenal','Mensual','Bimestral','Trimestral','Semestral','Anual'];
+const RECURRENCIA_MESES={'Mensual':1,'Bimestral':2,'Trimestral':3,'Semestral':6,'Anual':12};
+const RECURRENCIA_DIAS={'Semanal':7,'Quincenal':15};
+function siguienteFecha(dateStr, recurrencia, diaAncla) {
+  if (!dateStr) return null;
+  if (RECURRENCIA_DIAS[recurrencia]) return addDays(dateStr, RECURRENCIA_DIAS[recurrencia]);
+  return addMonths(dateStr, RECURRENCIA_MESES[recurrencia]||1, diaAncla);
+}
+
+function esc(v) {
+  return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 function catIcon(cat) {
   return {'Salario':'💼','Freelance':'💻','Honorarios':'🧾','Arriendo ingreso':'🏠','Dividendos':'📊','Bono':'🎁',
-    'Alimentación':'🍽️','Transporte':'🚗','Salud':'💊','Educación':'📚','Entretenimiento':'🎬',
+    'Alimentación':'🍽️','Mercado':'🛒','Transporte':'🚗','Salud':'💊','Educación':'📚','Entretenimiento':'🎬',
     'Ropa':'👕','Hogar':'🏠','Tecnología':'📱','Deporte':'⚽','Mascotas':'🐾','Arriendo gasto':'🔑',
     'Energía':'⚡','Agua':'💧','Gas':'🔥','Internet':'📡','Teléfono':'📞','TV/Streaming':'📺',
-    'Celular':'📱','Suscripción':'🔄','Impuesto':'🏛️','Cuota':'💳',
+    'Celular':'📱','Suscripción':'🔄','Impuesto':'🏛️','Cuota':'💳','Préstamo':'🤝','Abono crédito':'💳',
     'Acciones':'📈','Fondos':'📊','CDT':'🏦','Cripto':'₿','Finca raíz':'🏢'}[cat]||'💸';
 }
+// Acepta "1.500.000", "1,500,000", "1500000", "1.500.000,50" y "1,5"
 function parseMoney(str) {
-  if (!str && str!==0) return 0;
-  return parseFloat(String(str).replace(/[^0-9.,-]/g,'').replace(',','.'))||0;
-}
-
-// ── AMORTIZACIÓN ───────────────────────────────────────────────
-function calcAmortizacion(monto, tasaMensual, numCuotas, cuotasPagadas=0) {
-  const r=tasaMensual/100, n=numCuotas;
-  const cuota=(!r||r===0)?(n>0?monto/n:0):monto*r*Math.pow(1+r,n)/(Math.pow(1+r,n)-1);
-  let saldo=monto, totalInteres=0;
-  for(let i=0;i<cuotasPagadas;i++){
-    const im=saldo*r, cap=cuota-im;
-    saldo=Math.max(0,saldo-cap); totalInteres+=im;
+  if (typeof str==='number') return str;
+  if (!str) return 0;
+  let s=String(str).replace(/[^0-9.,-]/g,'');
+  const lastDot=s.lastIndexOf('.'), lastComma=s.lastIndexOf(',');
+  if (lastDot>=0&&lastComma>=0) {
+    const dec=lastDot>lastComma?'.':',';
+    s=s.split(dec==='.'?',':'.').join('');
+    s=s.replace(dec,'.');
+  } else {
+    const sep=lastDot>=0?'.':lastComma>=0?',':null;
+    if (sep) {
+      const parts=s.split(sep);
+      const miles=parts.length>2||(parts.length===2&&parts[1].length===3&&parts[0].length>0&&parts[0]!=='0'&&parts[0]!=='-0');
+      s=miles?parts.join(''):parts.join('.');
+    }
   }
-  const interesSig=saldo*r, capitalSig=Math.max(0,cuota-interesSig);
-  return{cuota,saldo,totalInteres,interesSig,capitalSig,totalPagar:cuota*n,totalInteresTotal:cuota*n-monto};
+  return parseFloat(s)||0;
+}
+function num(v) { return (v===''||v==null)?null:(typeof v==='number'?v:parseMoney(v)); }
+
+// ── MATEMÁTICA DE CRÉDITOS ─────────────────────────────────────
+// Tasa efectiva anual → mensual equivalente: (1+EA)^(1/12) − 1
+function tasaMensualDesdeEA(ea) { return (Math.pow(1+ea/100,1/12)-1)*100; }
+function pmt(saldo, r, n) {
+  if (n<=0) return 0;
+  if (!r) return saldo/n;
+  return saldo*r*Math.pow(1+r,n)/(Math.pow(1+r,n)-1);
+}
+// Plan de pagos desde el saldo actual con una cuota fija (sin seguro). infinito=true si la cuota no cubre el interés.
+function planPagos(saldo, r, cuota, desde, dia) {
+  const filas=[]; let s=saldo, fecha=desde;
+  if (cuota<=s*r+0.005 && s>0) return { filas, infinito:true, interes:Infinity };
+  let interes=0;
+  while (s>0.5 && filas.length<1200) {
+    const im=s*r, cap=Math.min(s, cuota-im);
+    s-=cap; interes+=im;
+    filas.push({ n:filas.length+1, fecha, cuota:im+cap, interes:im, capital:cap, saldo:Math.max(0,s) });
+    fecha=fecha?addMonths(fecha,1,dia):null;
+  }
+  return { filas, infinito:false, interes };
+}
+function saldoTeorico(monto, r, n, pagadas) {
+  const c=pmt(monto,r,n); let s=monto;
+  for (let i=0;i<pagadas&&s>0;i++) s=Math.max(0,s-(c-s*r));
+  return s;
 }
 
-// ── DASHBOARD ──────────────────────────────────────────────────
+function creditInfo(c) {
+  const monto=num(c.monto_total)||0, r=(num(c.tasa_interes)||0)/100;
+  const nTot=parseInt(c.cuotas_totales)||0, pagadas=parseInt(c.cuotas_pagadas)||0;
+  const seguro=num(c.seguro)||0;
+  let cuota=num(c.valor_cuota);
+  if (!cuota && nTot>0) cuota=pmt(monto,r,nTot);
+  cuota=cuota||0;
+  let saldo=num(c.saldo_pendiente);
+  if (saldo==null) saldo=nTot>0?saldoTeorico(monto,r,nTot,pagadas):monto;
+  const conPlan=cuota>0;
+  const dia=parseInt(c.dia_pago)||diaDe(c.fecha_proximo_pago);
+  const plan=conPlan&&saldo>0?planPagos(saldo,r,cuota,c.fecha_proximo_pago,dia):{filas:[],infinito:false,interes:0};
+  const restantes=plan.filas.length;
+  const fin=restantes&&c.fecha_proximo_pago?plan.filas[restantes-1].fecha:null;
+  const interesSig=saldo*r, capitalSig=Math.max(0,Math.min(saldo,cuota-interesSig));
+  const pct=monto>0?Math.max(0,Math.min(100,Math.round((monto-saldo)/monto*100))):0;
+  const meDeben=c.direccion==='Me deben';
+  const esPersona=c.tipo_credito==='Persona';
+  return { monto, r, nTot, pagadas, seguro, cuota, saldo, conPlan, dia, plan, restantes, fin, interesSig, capitalSig, pct, meDeben, esPersona };
+}
+
+// ── PANEL DE INICIO ────────────────────────────────────────────
 function renderDashboard() {
   const el=document.getElementById('view-dashboard');
   const ym=monthKey(navMonth);
@@ -120,10 +268,11 @@ function renderDashboard() {
   const prevBal=sum(DB.ingresos.filter(r=>(r.fecha||'').startsWith(prevYm)),'monto')
                -sum(DB.gastos.filter(r=>(r.fecha||'').startsWith(prevYm)),'monto');
   const diff=balance-prevBal;
-  const alerts=getAlerts(7);
+  const alerts=getAlerts(DIAS_AVISO);
   const recent=[...DB.ingresos.map(r=>({...r,tipo:'inc'})),...DB.gastos.map(r=>({...r,tipo:'exp'}))]
     .filter(r=>r.fecha).sort((a,b)=>b.fecha.localeCompare(a.fecha)).slice(0,6);
   const hasData=DB.ingresos.length||DB.gastos.length;
+  const deuda=DB.creditos.filter(c=>c.direccion!=='Me deben').reduce((a,c)=>a+creditInfo(c).saldo,0);
 
   el.innerHTML=`
     <div class="page-header">
@@ -148,53 +297,76 @@ function renderDashboard() {
     <div class="stats-row">
       <div class="stat-card"><div class="stat-icon green">🏦</div><div class="stat-label">Ahorros</div><div class="stat-value green">${fmt(sum(DB.ahorros,'monto'))}</div></div>
       <div class="stat-card"><div class="stat-icon blue">📈</div><div class="stat-label">Inversión</div><div class="stat-value blue">${fmt(sum(DB.inversiones,'monto_actual'))}</div></div>
-      <div class="stat-card"><div class="stat-icon red">💳</div><div class="stat-label">Deuda</div><div class="stat-value red">${fmt(sum(DB.creditos,'saldo_pendiente'))}</div></div>
+      <div class="stat-card"><div class="stat-icon red">💳</div><div class="stat-label">Deuda</div><div class="stat-value red">${fmt(deuda)}</div></div>
     </div>
-    ${alerts.map(a=>`
-      <div class="alert-banner ${a.cls}">
-        <div class="alert-icon">${a.icon}</div>
-        <div class="alert-text"><div class="alert-title">${a.title}</div><div class="alert-sub">${a.sub}</div></div>
-        ${a.action?`<button class="alert-btn ${a.cls}" onclick="${a.onclick}">${a.action}</button>`:''}
-      </div>`).join('')}
+    ${alerts.map(alertHTML).join('')}
     ${hasData?`
       <div class="charts-grid">
         <div class="chart-card"><div class="chart-title">Ingresos vs Gastos</div><canvas id="ch-bars"></canvas></div>
-        <div class="chart-card"><div class="chart-title">Por categoría</div><canvas id="ch-donut"></canvas></div>
+        <div class="chart-card"><div class="chart-title">Gastos del mes por categoría</div><canvas id="ch-donut"></canvas></div>
       </div>`:''}
     <div class="section-title">Últimas transacciones<span class="section-link" onclick="navigate('movimientos')">Ver todas →</span></div>
     ${recent.length
       ?`<div class="tx-list">${recent.map(r=>txItem(r,r.tipo)).join('')}</div>`
       :emptyState('📋','Sin movimientos aún','Registra tu primer ingreso o gasto.','Registrar','openTypePicker()')}
-    <div style="height:12px"></div>
-    <button class="btn btn-gray btn-full" onclick="exportarCSV()"><i data-lucide="download"></i> Exportar datos CSV</button>
   `;
   if(hasData) setTimeout(()=>{drawBars();drawDonut();},50);
-  lucide.createIcons();
 }
 
 function changeMonth(d){
   navMonth=new Date(navMonth.getFullYear(),navMonth.getMonth()+d,1);
-  renderDashboard(); lucide.createIcons();
+  render(currentView);
 }
 
+// ── AVISOS ─────────────────────────────────────────────────────
+// Un aviso se queda hasta que pagues o pulses "Olvidar" (que oculta solo esa fecha; la siguiente vuelve a avisar).
 function getAlerts(days){
   const alerts=[];
   DB.creditos.forEach(c=>{
-    if(!c.fecha_proximo_pago||parseFloat(c.saldo_pendiente)<=0)return;
+    const ci=creditInfo(c);
+    if(!c.fecha_proximo_pago||ci.saldo<=0||c.olvidado===c.fecha_proximo_pago)return;
     const d=daysUntil(c.fecha_proximo_pago);
-    if(d!==null&&d<=days) alerts.push({cls:d<=2?'red':'orange',icon:d<=2?'🚨':'⏰',
-      title:`Cuota ${c.nombre} — ${fmt(c.valor_cuota)}`,
-      sub:d<=0?'Vencida':`Vence en ${d}d · ${fmtDate(c.fecha_proximo_pago)}`,
-      action:'Pagar cuota',onclick:`pagarCuota('${c.id}')`});
+    if(d===null||d>days)return;
+    const monto=ci.conPlan?Math.min(ci.cuota,ci.saldo+ci.interesSig)+ci.seguro:ci.saldo;
+    alerts.push({d,cls:d<=2?'red':'orange',icon:d<0?'🚨':ci.meDeben?'🤝':'⏰',
+      title:`${ci.meDeben?'Cobrar a':'Cuota'} ${ci.esPersona&&c.entidad?c.entidad:c.nombre||'crédito'} — ${fmt(monto)}`,
+      sub:diasTexto(d,c.fecha_proximo_pago),
+      action:ci.meDeben?'Recibí':'Pagar',onclick:`openPagoCredito('${c.id}')`,
+      forget:`olvidarAviso('creditos','${c.id}')`});
   });
-  DB.pagos_programados.filter(p=>!isPagadoEsteMes(p)&&p.fecha_pago).forEach(p=>{
+  DB.pagos_programados.forEach(p=>{
+    if(p.pagado==='Si'||!p.fecha_pago||p.olvidado===p.fecha_pago)return;
     const d=daysUntil(p.fecha_pago);
-    if(d!==null&&d<=days) alerts.push({cls:d<=2?'red':'orange',icon:d<=2?'🚨':'📅',
-      title:`${p.descripcion} — ${fmt(p.monto)}`,
-      sub:d<=0?'Vencido':`Vence en ${d}d · ${fmtDate(p.fecha_pago)}`,
-      action:'Pagar',onclick:`pagarEsteMes('${p.id}')`});
+    if(d===null||d>days)return;
+    alerts.push({d,cls:d<=2?'red':'orange',icon:d<0?'🚨':'📅',
+      title:`${p.descripcion||'Pago'} — ${p.tipo_monto==='Variable'?'≈ ':''}${fmt(p.monto)}`,
+      sub:diasTexto(d,p.fecha_pago),
+      action:'Pagar',onclick:`openPagoProgramado('${p.id}')`,
+      forget:`olvidarAviso('pagos_programados','${p.id}')`});
   });
-  return alerts;
+  return alerts.sort((a,b)=>a.d-b.d);
+}
+function diasTexto(d,fecha){
+  if(d<0)return `Vencido hace ${-d} día${d===-1?'':'s'} · ${fmtDate(fecha)}`;
+  if(d===0)return `Vence hoy · ${fmtDate(fecha)}`;
+  if(d===1)return `Vence mañana · ${fmtDate(fecha)}`;
+  return `Vence en ${d} días · ${fmtDate(fecha)}`;
+}
+function alertHTML(a){
+  return `<div class="alert-banner ${a.cls}">
+    <div class="alert-icon">${a.icon}</div>
+    <div class="alert-text"><div class="alert-title">${esc(a.title)}</div><div class="alert-sub">${esc(a.sub)}</div></div>
+    <div class="alert-actions">
+      <button class="alert-btn ghost" onclick="${a.forget}" title="No volver a avisar de esta fecha">Olvidar</button>
+      <button class="alert-btn ${a.cls}" onclick="${a.onclick}">${a.action}</button>
+    </div>
+  </div>`;
+}
+async function olvidarAviso(section,id){
+  const r=DB[section].find(x=>x.id===id); if(!r)return;
+  const fecha=section==='creditos'?r.fecha_proximo_pago:r.fecha_pago;
+  await dbUpdate(section,id,{olvidado:fecha});
+  toast('🔕 No te recordaré esta fecha');render(currentView);
 }
 
 // ── MOVIMIENTOS ────────────────────────────────────────────────
@@ -204,17 +376,22 @@ function renderMovimientos(){
   let rows=movTab==='inc'?DB.ingresos.map(r=>({...r,tipo:'inc'}))
           :movTab==='exp'?DB.gastos.map(r=>({...r,tipo:'exp'}))
           :[...DB.ingresos.map(r=>({...r,tipo:'inc'})),...DB.gastos.map(r=>({...r,tipo:'exp'}))];
-  rows=rows.filter(r=>r.fecha).sort((a,b)=>b.fecha.localeCompare(a.fecha));
+  rows=rows.filter(r=>(r.fecha||'').startsWith(ym)).sort((a,b)=>b.fecha.localeCompare(a.fecha));
   const totalInc=sum(DB.ingresos.filter(r=>(r.fecha||'').startsWith(ym)),'monto');
   const totalExp=sum(DB.gastos.filter(r=>(r.fecha||'').startsWith(ym)),'monto');
 
   el.innerHTML=`
     <div class="page-header">
-      <div><div class="page-title">Movimientos</div><div class="page-sub">${rows.length} registros</div></div>
+      <div><div class="page-title">Movimientos</div><div class="page-sub">${rows.length} registros en el mes</div></div>
       <div class="page-header-right">
-        <button class="btn btn-blue btn-sm" onclick="openSheet('ingresos')"><i data-lucide="plus"></i></button>
-        <button class="btn btn-red btn-sm" onclick="openSheet('gastos')"><i data-lucide="plus"></i></button>
+        <button class="btn btn-blue btn-sm" onclick="openSheet('ingresos')" title="Nuevo ingreso"><i data-lucide="plus"></i></button>
+        <button class="btn btn-red btn-sm" onclick="openSheet('gastos')" title="Nuevo gasto"><i data-lucide="minus"></i></button>
       </div>
+    </div>
+    <div class="month-nav">
+      <button class="month-btn" onclick="changeMonth(-1)"><i data-lucide="chevron-left"></i></button>
+      <div class="month-label">${monthLabel(navMonth)}</div>
+      <button class="month-btn" onclick="changeMonth(1)"><i data-lucide="chevron-right"></i></button>
     </div>
     <div class="filter-tabs">
       <button class="f-tab ${movTab==='all'?'active':''}" onclick="setMovTab('all')">Todos</button>
@@ -228,12 +405,11 @@ function renderMovimientos(){
     </div>
     ${rows.length
       ?`<div class="tx-list">${rows.map(r=>txItem(r,r.tipo,true)).join('')}</div>`
-      :emptyState('🔄','Sin movimientos','Registra ingresos y gastos aquí.','Registrar','openTypePicker()')}
+      :emptyState('🔄','Sin movimientos este mes','Registra ingresos y gastos aquí.','Registrar','openTypePicker()')}
   `;
-  lucide.createIcons();
 }
 
-function setMovTab(tab){movTab=tab;renderMovimientos();lucide.createIcons();}
+function setMovTab(tab){movTab=tab;render('movimientos');}
 
 function txItem(r, tipo, showActions=false){
   const isInc=tipo==='inc', section=isInc?'ingresos':'gastos';
@@ -245,176 +421,541 @@ function txItem(r, tipo, showActions=false){
   return `<div class="tx-item">
     <div class="tx-ico ${tipo}">${catIcon(r.categoria)}</div>
     <div class="tx-info">
-      <div class="tx-name">${r.descripcion||r.categoria||(isInc?'Ingreso':'Gasto')}</div>
-      <div class="tx-meta">${r.categoria||'—'} · ${fmtDateShort(r.fecha)}</div>
+      <div class="tx-name">${esc(r.descripcion||r.categoria||(isInc?'Ingreso':'Gasto'))}</div>
+      <div class="tx-meta">${esc(r.categoria||'—')} · ${fmtDateShort(r.fecha)}</div>
     </div>
     ${btns}
     <div class="tx-amount ${tipo}">${isInc?'+':'-'}${fmt(r.monto)}</div>
   </div>`;
 }
 
-// ── CRÉDITOS ───────────────────────────────────────────────────
+// ── CRÉDITOS Y PRÉSTAMOS ───────────────────────────────────────
 function renderCreditos(){
   const el=document.getElementById('view-creditos');
-  const totalDeuda=sum(DB.creditos,'saldo_pendiente');
+  const debo=DB.creditos.filter(c=>c.direccion!=='Me deben');
+  const meDeben=DB.creditos.filter(c=>c.direccion==='Me deben');
+  const totalDeuda=debo.reduce((a,c)=>a+creditInfo(c).saldo,0);
+  const totalCobrar=meDeben.reduce((a,c)=>a+creditInfo(c).saldo,0);
   el.innerHTML=`
     <div class="page-header">
       <div><div class="page-title">Créditos</div>
-        <div class="page-sub">Deuda: <strong style="color:var(--red)">${fmt(totalDeuda)}</strong></div>
+        <div class="page-sub">Debo: <strong style="color:var(--red)">${fmt(totalDeuda)}</strong>${meDeben.length?` · Me deben: <strong style="color:var(--green)">${fmt(totalCobrar)}</strong>`:''}</div>
       </div>
       <button class="btn btn-blue btn-sm" onclick="openSheet('creditos')"><i data-lucide="plus"></i></button>
     </div>
-    ${DB.creditos.length
-      ?`<div class="credit-list">${DB.creditos.map(creditCard).join('')}</div>`
-      :emptyState('💳','Sin créditos','Agrega monto, tasa y plazo —\nla cuota se calcula automáticamente.','Agregar',"openSheet('creditos')")}
+    ${DB.creditos.length?`
+      ${debo.length?`<div class="credit-list">${debo.map(creditCard).join('')}</div>`:''}
+      ${meDeben.length?`<div class="section-title mt-20">🤝 Me deben</div><div class="credit-list">${meDeben.map(creditCard).join('')}</div>`:''}`
+      :emptyState('💳','Sin créditos ni préstamos','Agrega créditos de bancos o préstamos\ncon amigos y familia.','Agregar',"openSheet('creditos')")}
   `;
-  lucide.createIcons();
 }
 
 function creditCard(c){
-  const monto=parseFloat(c.monto_total)||0, tasa=parseFloat(c.tasa_interes)||0;
-  const nCuotas=parseInt(c.cuotas_totales)||0, pagadas=parseInt(c.cuotas_pagadas)||0;
-  let saldo,cuota,interesSig,capitalSig;
-  if(monto>0&&nCuotas>0){
-    const am=calcAmortizacion(monto,tasa,nCuotas,pagadas);
-    saldo=parseFloat(c.saldo_pendiente)||am.saldo; cuota=parseFloat(c.valor_cuota)||am.cuota;
-    interesSig=saldo*(tasa/100); capitalSig=Math.max(0,cuota-interesSig);
-  }else{
-    saldo=parseFloat(c.saldo_pendiente)||0; cuota=parseFloat(c.valor_cuota)||0;
-    interesSig=0; capitalSig=cuota;
-  }
-  const pagado=monto-saldo, pct=monto>0?Math.round((pagado/monto)*100):0;
+  const ci=creditInfo(c);
+  const {monto,saldo,cuota,seguro,pct,meDeben,esPersona}=ci;
   const color=pct>=70?'var(--green)':pct>=35?'var(--orange)':'var(--red)';
   const d=daysUntil(c.fecha_proximo_pago);
   const nextCls=d!==null&&saldo>0?(d<=2?'urgent':d<=10?'warn':''):'';
-  const nextLabel=d!==null&&saldo>0?(d<=0?'¡Vencida!':d===0?'Hoy':`en ${d}d`):'';
-  const cuotasRest=nCuotas-pagadas;
-  const inicio=c.fecha_inicio?new Date(c.fecha_inicio+'T12:00:00'):null;
-  const proxPago=c.fecha_proximo_pago?new Date(c.fecha_proximo_pago+'T12:00:00'):null;
-  const fin=inicio&&nCuotas>0?new Date(inicio.getFullYear(),inicio.getMonth()+nCuotas,inicio.getDate()):null;
-  const fmtD=d=>d.toLocaleDateString('es-CO',{day:'numeric',month:'short',year:'numeric'});
+  const nextLabel=d!==null&&saldo>0?(d<0?'¡Vencida!':d===0?'Hoy':`en ${d}d`):'';
+  const titulo=c.entidad||(esPersona?'Persona':'Entidad');
+  const tipoTxt=esPersona?(meDeben?'Me debe':'Le debo'):'Banco';
+  const tasaTxt=ci.r?(c.tasa_tipo==='E.A.'?`${esc(c.tasa_ingresada)}% EA`:`${+(ci.r*100).toFixed(3)}% mes`):'0%';
 
   return `<div class="credit-card">
     <div class="cc-header">
-      <div><div class="cc-bank">${c.entidad||'Entidad'}</div><div class="cc-name">${c.nombre||'Crédito'}</div></div>
-      <div class="cc-emoji">💳</div>
+      <div><div class="cc-bank">${esc(titulo)} · ${tipoTxt}</div><div class="cc-name">${esc(c.nombre||'Crédito')}</div></div>
+      <div class="cc-emoji">${esPersona?'🤝':'💳'}</div>
     </div>
     <div class="cc-progress-labels">
-      <span>Pagado ${fmt(pagado)}</span>
+      <span>${meDeben?'Recibido':'Pagado'} ${fmt(Math.max(0,monto-saldo))}</span>
       <span style="font-weight:700">${pct}%</span>
       <span>Saldo ${fmt(saldo)}</span>
     </div>
     <div class="cc-bar"><div class="cc-fill" style="width:${pct}%;background:${color}"></div></div>
 
     <div class="cc-stats">
-      <div class="cc-stat"><div class="cc-stat-l">Cuota</div><div class="cc-stat-v">${fmt(cuota)}</div></div>
-      <div class="cc-stat"><div class="cc-stat-l">Cuotas</div><div class="cc-stat-v">${pagadas}/${nCuotas||'—'}</div></div>
-      <div class="cc-stat"><div class="cc-stat-l">Tasa</div><div class="cc-stat-v">${tasa?tasa+'%':'—'}</div></div>
+      <div class="cc-stat"><div class="cc-stat-l">Cuota</div><div class="cc-stat-v">${cuota?fmt(cuota+seguro):'Libre'}</div></div>
+      <div class="cc-stat"><div class="cc-stat-l">Cuotas</div><div class="cc-stat-v">${ci.nTot?`${ci.pagadas}/${ci.nTot}`:(ci.pagadas||'—')}</div></div>
+      <div class="cc-stat"><div class="cc-stat-l">Tasa</div><div class="cc-stat-v">${tasaTxt}</div></div>
     </div>
 
-    ${saldo>0&&cuota>0?`
+    ${saldo>0&&cuota>0&&!ci.plan.infinito?`
     <div class="amort-box">
       <div class="amort-title">Próxima cuota</div>
       <div class="amort-row">
-        <div class="amort-item"><div class="amort-label">Interés</div><div class="amort-val red">${fmt(interesSig)}</div></div>
+        <div class="amort-item"><div class="amort-label">Interés</div><div class="amort-val red">${fmt(ci.interesSig)}</div></div>
         <div class="amort-sep">+</div>
-        <div class="amort-item"><div class="amort-label">Capital</div><div class="amort-val green">${fmt(capitalSig)}</div></div>
+        <div class="amort-item"><div class="amort-label">Capital</div><div class="amort-val green">${fmt(ci.capitalSig)}</div></div>
+        ${seguro?`<div class="amort-sep">+</div><div class="amort-item"><div class="amort-label">Seguro</div><div class="amort-val">${fmt(seguro)}</div></div>`:''}
         <div class="amort-sep">=</div>
-        <div class="amort-item"><div class="amort-label">Total</div><div class="amort-val blue">${fmt(cuota)}</div></div>
+        <div class="amort-item"><div class="amort-label">Total</div><div class="amort-val blue">${fmt(ci.interesSig+ci.capitalSig+seguro)}</div></div>
       </div>
-      ${cuotasRest>0?`<div class="amort-footer">Quedan <strong>${cuotasRest}</strong> cuotas</div>`:''}
+      <div class="amort-footer">Quedan <strong>${ci.restantes}</strong> cuotas · intereses por pagar ${fmt(ci.plan.interes)}</div>
     </div>`:''}
+    ${ci.plan.infinito?`<div class="amort-box"><div class="amort-footer" style="color:var(--red)">⚠️ La cuota no alcanza a cubrir el interés: la deuda nunca termina. Revisa la tasa o la cuota.</div></div>`:''}
 
-    ${inicio||proxPago?`
+    ${c.fecha_inicio||c.fecha_proximo_pago?`
     <div class="credit-timeline">
       <div class="ct-labels">
-        <span>${inicio?`📅 Inicio<br><strong>${fmtD(inicio)}</strong>`:'&nbsp;'}</span>
-        <span style="text-align:center">${proxPago&&saldo>0?`🔔<br><strong>${fmtD(proxPago)}</strong>${nextLabel?`<br><span class="${nextCls}">${nextLabel}</span>`:''}`:''}</span>
-        <span style="text-align:right">${fin?`🏁 Fin<br><strong>${fmtD(fin)}</strong>`:'&nbsp;'}</span>
+        <span>${c.fecha_inicio?`📅 Inicio<br><strong>${fmtDate(c.fecha_inicio)}</strong>`:'&nbsp;'}</span>
+        <span style="text-align:center">${c.fecha_proximo_pago&&saldo>0?`🔔 ${meDeben?'Cobro':'Próx. pago'}<br><strong>${fmtDate(c.fecha_proximo_pago)}</strong>${nextLabel?`<br><span class="${nextCls}">${nextLabel}</span>`:''}`:''}</span>
+        <span style="text-align:right">${ci.fin&&saldo>0?`🏁 Terminas<br><strong>${fmtDate(ci.fin)}</strong>`:'&nbsp;'}</span>
       </div>
       <div class="ct-bar"><div class="ct-fill" style="width:${pct}%;background:${color}">
         ${pct>10?`<span class="ct-pct">${pct}%</span>`:''}
       </div>${pct<=10?`<span class="ct-pct-out">${pct}%</span>`:''}</div>
-      <div class="ct-sub">${pagadas} de ${nCuotas||'?'} · ${cuotasRest} restantes</div>
     </div>`:''}
 
     <div class="cc-actions">
-      <button class="btn btn-gray btn-sm" onclick="editRow('creditos','${c.id}')"><i data-lucide="pencil"></i></button>
-      <button class="btn btn-red btn-sm" onclick="deleteRow('creditos','${c.id}')"><i data-lucide="trash-2"></i></button>
-      ${saldo>0
-        ?`<button class="btn btn-green btn-sm" onclick="pagarCuota('${c.id}')"><i data-lucide="check-circle-2"></i> Pagar ${fmt(cuota)}</button>`
+      <button class="btn btn-gray btn-sm" onclick="editRow('creditos','${c.id}')" title="Editar"><i data-lucide="pencil"></i></button>
+      <button class="btn btn-red btn-sm" onclick="deleteRow('creditos','${c.id}')" title="Eliminar"><i data-lucide="trash-2"></i></button>
+      <button class="btn btn-gray btn-sm" onclick="openTablaCredito('${c.id}')" title="Plan de pagos e historial"><i data-lucide="table-2"></i></button>
+      ${saldo>0?`
+        <button class="btn btn-gray btn-sm" onclick="openAbono('${c.id}')"><i data-lucide="calculator"></i> Abonar</button>
+        <button class="btn btn-green btn-sm" onclick="openPagoCredito('${c.id}')"><i data-lucide="check-circle-2"></i> ${meDeben?'Recibí':'Pagar'}</button>`
         :'<span class="badge badge-green" style="padding:6px 12px">✅ Saldado</span>'}
     </div>
   </div>`;
 }
 
+// Formulario de crédito / préstamo
+function renderCreditoForm(row){
+  const v=f=>esc(row?(row[f]??''):'');
+  const tipoSel=row?(row.tipo_credito==='Persona'?(row.direccion==='Me deben'?'me':'debo'):'banco'):'banco';
+  const tasaIng=row?(row.tasa_ingresada??row.tasa_interes??''):'';
+  document.getElementById('sheet-body').innerHTML=`
+    <div class="sheet-title">${row?'✏️ Editar crédito':'💳 Nuevo crédito o préstamo'}</div>
+    <div class="sheet-sub">La cuota, el próximo pago y la fecha final se calculan solos</div>
+    <form id="sh-form" onsubmit="saveFormCredito(event)" oninput="recalcCredito()">
+      <div class="form-group"><label class="form-label">Tipo</label>
+        <select id="cr-tipo" class="form-control" onchange="recalcCredito()">
+          <option value="banco"${tipoSel==='banco'?' selected':''}>Crédito con banco o entidad</option>
+          <option value="debo"${tipoSel==='debo'?' selected':''}>Préstamo de una persona (yo le debo)</option>
+          <option value="me"${tipoSel==='me'?' selected':''}>Le presté a alguien (me debe)</option>
+        </select></div>
+      <div class="form-row">
+        <div class="form-group"><label class="form-label">Descripción</label>
+          <input type="text" name="nombre" class="form-control" value="${v('nombre')}" placeholder="Libre inversión" required></div>
+        <div class="form-group"><label class="form-label" id="lbl-entidad">Banco</label>
+          <input type="text" name="entidad" class="form-control" value="${v('entidad')}" placeholder="Bancolombia" required></div>
+      </div>
+      <div class="calc-box">
+        <div class="calc-title">📐 Condiciones</div>
+        <div class="form-group"><label class="form-label">Monto prestado</label>
+          <input type="text" inputmode="decimal" name="monto_total" id="cr-monto" class="form-control amount" value="${v('monto_total')}" placeholder="0" required></div>
+        <div class="form-row">
+          <div class="form-group"><label class="form-label">Tasa de interés (%)</label>
+            <input type="text" inputmode="decimal" id="cr-tasa" class="form-control" value="${esc(tasaIng)}" placeholder="0"></div>
+          <div class="form-group"><label class="form-label">La tasa es</label>
+            <select id="cr-tasa-tipo" class="form-control" onchange="recalcCredito()">
+              <option value="Mensual"${row?.tasa_tipo!=='E.A.'?' selected':''}>Mensual (M.V.)</option>
+              <option value="E.A."${row?.tasa_tipo==='E.A.'?' selected':''}>Efectiva anual (E.A.)</option>
+            </select></div>
+        </div>
+        <div class="form-row">
+          <div class="form-group"><label class="form-label">Número de cuotas</label>
+            <input type="text" inputmode="numeric" id="cr-cuotas" class="form-control" value="${v('cuotas_totales')}" placeholder="0 = sin cuotas"></div>
+          <div class="form-group"><label class="form-label">Cuotas ya pagadas</label>
+            <input type="text" inputmode="numeric" id="cr-pagadas" class="form-control" value="${v('cuotas_pagadas')||'0'}" placeholder="0"></div>
+        </div>
+        <div class="form-row">
+          <div class="form-group"><label class="form-label">Fecha desembolso</label>
+            <input type="date" id="cr-inicio" class="form-control" value="${v('fecha_inicio')}"></div>
+          <div class="form-group"><label class="form-label">Próximo pago</label>
+            <input type="date" id="cr-prox" class="form-control" value="${v('fecha_proximo_pago')}"${row?' data-touched="1"':''}></div>
+        </div>
+        <div class="form-row">
+          <div class="form-group"><label class="form-label">Seguro / manejo al mes</label>
+            <input type="text" inputmode="decimal" id="cr-seguro" class="form-control" value="${v('seguro')}" placeholder="0"></div>
+          <div class="form-group"><label class="form-label">Cuota sin seguro</label>
+            <input type="text" inputmode="decimal" id="cr-cuota" class="form-control" value="${v('valor_cuota')}" placeholder="auto"></div>
+        </div>
+        <div class="form-group"><label class="form-label">Saldo actual (si lo sabes por el extracto)</label>
+          <input type="text" inputmode="decimal" id="cr-saldo" class="form-control" value="${v('saldo_pendiente')}" placeholder="auto"></div>
+        <div id="calc-result" class="calc-result hidden"></div>
+      </div>
+      <div class="form-actions">
+        <button type="button" class="btn btn-gray" onclick="closeSheet()">Cancelar</button>
+        <button type="submit" class="btn btn-blue">${row?'Guardar':'Guardar crédito'}</button>
+      </div>
+    </form>`;
+  const fi=document.getElementById('cr-inicio');
+  if(!fi.value)fi.value=hoyLocal();
+  document.getElementById('cr-prox').addEventListener('input',e=>{e.target.dataset.touched='1';});
+  recalcCredito();
+}
+
+function leerCreditoForm(){
+  const g=id=>document.getElementById(id);
+  const tasaIng=parseMoney(g('cr-tasa').value);
+  const tasaTipo=g('cr-tasa-tipo').value;
+  const tasaMes=tasaTipo==='E.A.'?tasaMensualDesdeEA(tasaIng):tasaIng;
+  return {
+    tipo:g('cr-tipo').value, monto:parseMoney(g('cr-monto').value), tasaIng, tasaTipo, tasaMes,
+    cuotas:parseInt(g('cr-cuotas').value)||0, pagadas:parseInt(g('cr-pagadas').value)||0,
+    inicio:g('cr-inicio').value, prox:g('cr-prox').value,
+    seguro:parseMoney(g('cr-seguro').value), cuotaManual:num(g('cr-cuota').value), saldoManual:num(g('cr-saldo').value)
+  };
+}
+
+function recalcCredito(){
+  const g=id=>document.getElementById(id);
+  if(!g('cr-tipo'))return;
+  const x=leerCreditoForm();
+  g('lbl-entidad').textContent=x.tipo==='banco'?'Banco':'Persona';
+  g('sh-form').entidad.placeholder=x.tipo==='banco'?'Bancolombia':'Nombre';
+  // Próximo pago automático hasta que el usuario lo cambie a mano
+  if(x.inicio&&!g('cr-prox').dataset.touched&&x.cuotas>0) g('cr-prox').value=addMonths(x.inicio,x.pagadas+1);
+  const r=x.tasaMes/100;
+  const cuotaAuto=x.cuotas>0?pmt(x.monto,r,x.cuotas):0;
+  const saldoAuto=x.cuotas>0?saldoTeorico(x.monto,r,x.cuotas,x.pagadas):x.monto;
+  g('cr-cuota').placeholder=cuotaAuto?`auto: ${Math.round(cuotaAuto)}`:'opcional';
+  g('cr-saldo').placeholder=`auto: ${Math.round(saldoAuto)}`;
+  const cuota=x.cuotaManual||cuotaAuto, saldo=x.saldoManual??saldoAuto;
+  const res=g('calc-result');
+  if(!x.monto){res.classList.add('hidden');return;}
+  const prox=g('cr-prox').value;
+  const plan=cuota>0?planPagos(saldo,r,cuota,prox||null,diaDe(prox)):null;
+  const ult=plan&&!plan.infinito&&plan.filas.length?plan.filas[plan.filas.length-1]:null;
+  res.classList.remove('hidden');
+  res.innerHTML=`
+    <div class="calc-preview">
+      <div class="calc-prev-item"><div class="calc-prev-l">Cuota total</div><div class="calc-prev-v blue">${cuota?fmt(cuota+x.seguro):'Libre'}</div></div>
+      <div class="calc-prev-item"><div class="calc-prev-l">Saldo hoy</div><div class="calc-prev-v">${fmt(saldo)}</div></div>
+      <div class="calc-prev-item"><div class="calc-prev-l">Intereses que faltan</div><div class="calc-prev-v red">${plan?(plan.infinito?'∞':fmt(plan.interes)):'—'}</div></div>
+      <div class="calc-prev-item"><div class="calc-prev-l">Terminas</div><div class="calc-prev-v">${ult&&ult.fecha?fmtDate(ult.fecha):'—'}</div></div>
+    </div>
+    ${x.tasaTipo==='E.A.'&&x.tasaIng?`<div class="amort-footer">${x.tasaIng}% E.A. equivale a ${x.tasaMes.toFixed(3)}% mensual</div>`:''}
+    ${plan?.infinito?`<div class="amort-footer" style="color:var(--red)">⚠️ Esa cuota no cubre el interés mensual.</div>`:''}`;
+}
+
+async function saveFormCredito(e){
+  e.preventDefault();
+  const x=leerCreditoForm();
+  const f=document.getElementById('sh-form');
+  const r=x.tasaMes/100;
+  const cuotaAuto=x.cuotas>0?pmt(x.monto,r,x.cuotas):0;
+  const data={
+    tipo_credito:x.tipo==='banco'?'Banco':'Persona',
+    direccion:x.tipo==='me'?'Me deben':'Debo',
+    nombre:f.nombre.value.trim(), entidad:f.entidad.value.trim(),
+    monto_total:x.monto, tasa_ingresada:x.tasaIng, tasa_tipo:x.tasaTipo, tasa_interes:+x.tasaMes.toFixed(6),
+    cuotas_totales:x.cuotas, cuotas_pagadas:x.pagadas,
+    fecha_inicio:x.inicio||null, fecha_proximo_pago:x.prox||null, dia_pago:diaDe(x.prox),
+    seguro:x.seguro||0,
+    valor_cuota:Math.round(x.cuotaManual||cuotaAuto)||0,
+    saldo_pendiente:Math.round(x.saldoManual??(x.cuotas>0?saldoTeorico(x.monto,r,x.cuotas,x.pagadas):x.monto)),
+  };
+  const old=editId?DB.creditos.find(c=>c.id===editId):null;
+  if(old&&old.fecha_proximo_pago!==data.fecha_proximo_pago)data.olvidado=null;
+  if(editId){await dbUpdate('creditos',editId,data);toast('✅ Crédito actualizado');}
+  else{await dbPut('creditos',{...data,historial:[]});toast('✅ Crédito registrado');}
+  closeSheet();render(currentView);
+}
+
+// Pagar una cuota (o registrar un pago a un préstamo sin cuotas fijas)
+function openPagoCredito(id){
+  const c=DB.creditos.find(x=>x.id===id); if(!c)return;
+  const ci=creditInfo(c);
+  const sugerido=ci.conPlan?Math.round(Math.min(ci.cuota,ci.saldo+ci.interesSig)+ci.seguro):'';
+  editId=id; editSection='creditos';
+  document.getElementById('sheet-body').innerHTML=`
+    <div class="sheet-title">${ci.meDeben?'🤝 Registrar pago recibido':'💳 Pagar cuota'}</div>
+    <div class="sheet-sub">${esc(c.nombre||'')} · saldo ${fmt(ci.saldo)}</div>
+    <form id="sh-form" onsubmit="savePagoCredito(event)">
+      <div class="form-group"><label class="form-label">Valor ${ci.meDeben?'recibido':'pagado'}</label>
+        <input type="text" inputmode="decimal" name="monto" class="form-control amount" value="${sugerido}" placeholder="0" required></div>
+      <div class="form-row">
+        <div class="form-group"><label class="form-label">Fecha</label>
+          <input type="date" name="fecha" class="form-control" value="${hoyLocal()}" required></div>
+        <div class="form-group"><label class="form-label">Forma de pago</label>
+          <select name="forma_pago" class="form-control">${['Débito','Transferencia','Efectivo','Nequi/Daviplata','Crédito'].map(o=>`<option>${o}</option>`).join('')}</select></div>
+      </div>
+      <div class="amort-footer">Primero se cubre el interés del mes${ci.seguro?' y el seguro':''}; el resto baja el saldo. Queda registrado en ${ci.meDeben?'Ingresos':'Gastos'}.</div>
+      <div class="form-actions">
+        <button type="button" class="btn btn-gray" onclick="closeSheet()">Cancelar</button>
+        <button type="submit" class="btn btn-green">Registrar</button>
+      </div>
+    </form>`;
+  document.getElementById('overlay').classList.remove('hidden');
+}
+
+async function savePagoCredito(e){
+  e.preventDefault();
+  const f=e.target; f.querySelector('[type=submit]').disabled=true;
+  const c=DB.creditos.find(x=>x.id===editId); if(!c)return closeSheet();
+  const ci=creditInfo(c);
+  const monto=parseMoney(f.monto.value), fecha=f.fecha.value||hoyLocal();
+  const seguro=ci.conPlan?Math.min(ci.seguro,monto):0;
+  const interes=Math.max(0,Math.min(ci.saldo*ci.r,monto-seguro));
+  const capital=Math.max(0,Math.min(ci.saldo,monto-seguro-interes));
+  const nuevoSaldo=Math.round(Math.max(0,ci.saldo-capital));
+  const changes={
+    saldo_pendiente:nuevoSaldo,
+    historial:[...(c.historial||[]),{id:DB_API.uuid(),fecha,tipo:'cuota',monto,interes:Math.round(interes),capital:Math.round(capital),seguro}],
+    olvidado:null,
+  };
+  if(ci.conPlan)changes.cuotas_pagadas=ci.pagadas+1;
+  if(nuevoSaldo>0&&c.fecha_proximo_pago)changes.fecha_proximo_pago=addMonths(c.fecha_proximo_pago,1,ci.dia);
+  await dbUpdate('creditos',c.id,changes);
+  await dbPut(ci.meDeben?'ingresos':'gastos',{fecha,descripcion:`${ci.meDeben?'Pago de':'Cuota:'} ${c.nombre||c.entidad||'crédito'}`,
+    monto,categoria:ci.meDeben?'Préstamo':(ci.esPersona?'Préstamo':'Cuota'),forma_pago:f.forma_pago.value});
+  closeSheet();
+  toast(nuevoSaldo>0?`✅ Registrado · Saldo: ${fmt(nuevoSaldo)}`:'🎉 ¡Crédito saldado!');
+  render(currentView);
+}
+
+// Simulador de abono a capital: reducir plazo o reducir cuota
+function openAbono(id){
+  const c=DB.creditos.find(x=>x.id===id); if(!c)return;
+  const ci=creditInfo(c);
+  editId=id; editSection='creditos';
+  document.getElementById('sheet-body').innerHTML=`
+    <div class="sheet-title">🧮 Abono a capital</div>
+    <div class="sheet-sub">${esc(c.nombre||'')} · saldo ${fmt(ci.saldo)}${ci.conPlan?` · cuota ${fmt(ci.cuota+ci.seguro)}`:''}</div>
+    <form id="sh-form" onsubmit="saveAbono(event)" oninput="simularAbono()" onchange="simularAbono()">
+      <div class="form-group"><label class="form-label">¿Cuánto quieres abonar?</label>
+        <input type="text" inputmode="decimal" name="monto" class="form-control amount" placeholder="0" required></div>
+      ${ci.conPlan?`
+      <div class="form-group"><label class="form-label">El abono debe</label>
+        <select name="modo" class="form-control">
+          <option value="plazo">Reducir el plazo (misma cuota, terminas antes)</option>
+          <option value="cuota">Reducir la cuota (mismo plazo, pagas menos al mes)</option>
+        </select></div>`:''}
+      <div class="form-group"><label class="form-label">Fecha</label>
+        <input type="date" name="fecha" class="form-control" value="${hoyLocal()}"></div>
+      <div id="sim-result"></div>
+      <div class="form-actions">
+        <button type="button" class="btn btn-gray" onclick="closeSheet()">Cerrar</button>
+        <button type="submit" class="btn btn-blue">Aplicar abono</button>
+      </div>
+    </form>`;
+  document.getElementById('overlay').classList.remove('hidden');
+  simularAbono();
+}
+
+function calcAbono(c, abono){
+  const ci=creditInfo(c);
+  const A=Math.min(Math.max(0,abono),ci.saldo), S2=ci.saldo-A;
+  const base=ci.plan;
+  if(!ci.conPlan||base.infinito||!base.filas.length) return { ci, A, S2, base };
+  const plazo=planPagos(S2,ci.r,ci.cuota,c.fecha_proximo_pago,ci.dia);
+  const nuevaCuota=pmt(S2,ci.r,base.filas.length);
+  const cuota=planPagos(S2,ci.r,nuevaCuota,c.fecha_proximo_pago,ci.dia);
+  return { ci, A, S2, base, plazo, nuevaCuota, cuota };
+}
+
+function simularAbono(){
+  const f=document.getElementById('sh-form'); if(!f||!document.getElementById('sim-result'))return;
+  const c=DB.creditos.find(x=>x.id===editId); if(!c)return;
+  const abono=parseMoney(f.monto.value);
+  const s=calcAbono(c,abono);
+  const out=document.getElementById('sim-result');
+  if(!abono){out.innerHTML=s.ci.conPlan&&!s.base.infinito&&s.base.filas.length?`<div class="amort-footer">Hoy: ${s.base.filas.length} cuotas restantes, terminas ${s.ci.fin?fmtDate(s.ci.fin):'—'}, intereses por pagar ${fmt(s.base.interes)}.</div>`:'';return;}
+  if(!s.plazo){out.innerHTML=`<div class="amort-footer">Nuevo saldo: <strong>${fmt(s.S2)}</strong>${abono>s.ci.saldo?' (el abono supera el saldo; se toma solo el saldo)':''}</div>`;return;}
+  const finDe=p=>p.filas.length&&p.filas[p.filas.length-1].fecha?fmtDate(p.filas[p.filas.length-1].fecha):(p.filas.length?'—':'Hoy');
+  const modo=f.modo?.value||'plazo';
+  out.innerHTML=`
+    <div class="sim-grid">
+      <div class="sim-col"><div class="sim-h">Sin abono</div>
+        <div>${s.base.filas.length} cuotas de ${fmt(s.ci.cuota+s.ci.seguro)}</div>
+        <div>Terminas: <strong>${finDe(s.base)}</strong></div>
+        <div>Intereses: <span class="red">${fmt(s.base.interes)}</span></div></div>
+      <div class="sim-col ${modo==='plazo'?'sel':''}"><div class="sim-h">Reducir plazo</div>
+        <div>${s.plazo.filas.length} cuotas de ${fmt(s.ci.cuota+s.ci.seguro)}</div>
+        <div>Terminas: <strong>${finDe(s.plazo)}</strong></div>
+        <div>Ahorras: <strong class="green">${fmt(s.base.interes-s.plazo.interes)}</strong></div>
+        <div class="muted">${s.base.filas.length-s.plazo.filas.length} cuotas menos</div></div>
+      <div class="sim-col ${modo==='cuota'?'sel':''}"><div class="sim-h">Reducir cuota</div>
+        <div>${s.cuota.filas.length} cuotas de ${fmt(s.nuevaCuota+s.ci.seguro)}</div>
+        <div>Terminas: <strong>${finDe(s.cuota)}</strong></div>
+        <div>Ahorras: <strong class="green">${fmt(s.base.interes-s.cuota.interes)}</strong></div>
+        <div class="muted">${fmt(s.ci.cuota-s.nuevaCuota)} menos al mes</div></div>
+    </div>
+    <div class="amort-footer">Al hacer el abono, dile al banco cuál de las dos opciones quieres: algunos lo aplican a la cuota si no lo pides.</div>`;
+}
+
+async function saveAbono(e){
+  e.preventDefault();
+  const f=e.target;
+  const c=DB.creditos.find(x=>x.id===editId); if(!c)return closeSheet();
+  const s=calcAbono(c,parseMoney(f.monto.value));
+  if(!s.A){toast('Escribe el valor del abono','err');return;}
+  if(!confirm(`¿Aplicar abono de ${fmt(s.A)}? Quedará registrado en ${s.ci.meDeben?'Ingresos':'Gastos'}.`))return;
+  const fecha=f.fecha.value||hoyLocal();
+  const modo=f.modo?.value||'plazo';
+  const changes={
+    saldo_pendiente:Math.round(s.S2),
+    historial:[...(c.historial||[]),{id:DB_API.uuid(),fecha,tipo:'abono',modo,monto:s.A,capital:s.A,interes:0}],
+  };
+  if(s.plazo){
+    if(modo==='cuota')changes.valor_cuota=Math.round(s.nuevaCuota);
+    else changes.cuotas_totales=s.ci.pagadas+s.plazo.filas.length;
+  }
+  await dbUpdate('creditos',c.id,changes);
+  await dbPut(s.ci.meDeben?'ingresos':'gastos',{fecha,descripcion:`Abono: ${c.nombre||c.entidad||'crédito'}`,
+    monto:s.A,categoria:s.ci.meDeben?'Préstamo':'Abono crédito',forma_pago:'Transferencia'});
+  closeSheet();toast(`✅ Abono aplicado · Saldo: ${fmt(s.S2)}`);render(currentView);
+}
+
+// Plan de pagos completo + historial
+function openTablaCredito(id){
+  const c=DB.creditos.find(x=>x.id===id); if(!c)return;
+  const ci=creditInfo(c);
+  const hist=[...(c.historial||[])].sort((a,b)=>b.fecha.localeCompare(a.fecha));
+  document.getElementById('sheet-body').innerHTML=`
+    <div class="sheet-title">📋 ${esc(c.nombre||'Crédito')}</div>
+    <div class="sheet-sub">Saldo ${fmt(ci.saldo)}${ci.fin?` · terminas ${fmtDate(ci.fin)}`:''}</div>
+    ${ci.plan.filas.length?`
+    <div class="section-title">Plan de pagos</div>
+    <div class="table-wrap"><table class="amort-table">
+      <thead><tr><th>#</th><th>Fecha</th><th>Cuota</th><th>Interés</th><th>Capital</th><th>Saldo</th></tr></thead>
+      <tbody>${ci.plan.filas.map(f=>`<tr><td>${ci.pagadas+f.n}</td><td>${f.fecha?fmtDateShort(f.fecha)+' '+f.fecha.slice(2,4):'—'}</td><td>${fmt(f.cuota+ci.seguro)}</td><td>${fmt(f.interes)}</td><td>${fmt(f.capital)}</td><td>${fmt(f.saldo)}</td></tr>`).join('')}</tbody>
+    </table></div>`:'<div class="amort-footer">Sin cuotas fijas: registra los pagos cuando los hagas.</div>'}
+    <div class="section-title mt-20">Historial</div>
+    ${hist.length?`<div class="table-wrap"><table class="amort-table">
+      <thead><tr><th>Fecha</th><th>Tipo</th><th>Valor</th><th>Interés</th><th>Capital</th></tr></thead>
+      <tbody>${hist.map(h=>`<tr><td>${fmtDate(h.fecha)}</td><td>${h.tipo==='abono'?'Abono':'Cuota'}</td><td>${fmt(h.monto)}</td><td>${fmt(h.interes)}</td><td>${fmt(h.capital)}</td></tr>`).join('')}</tbody>
+    </table></div>`:'<div class="amort-footer">Todavía no hay pagos registrados aquí.</div>'}
+    <div class="form-actions"><button type="button" class="btn btn-gray btn-full" onclick="closeSheet()">Cerrar</button></div>`;
+  document.getElementById('overlay').classList.remove('hidden');
+}
+
 // ── PAGOS PROGRAMADOS ──────────────────────────────────────────
-function isPagadoEsteMes(p){
-  if(p.pagado==='Si') return true;
-  if(!p.ultimo_pago) return false;
-  return p.ultimo_pago.startsWith(monthKey(new Date()));
+function pagoEstado(p){
+  if(p.pagado==='Si')return{cls:'gray',label:'Terminado',orden:3};
+  const d=daysUntil(p.fecha_pago);
+  if(d===null)return{cls:'gray',label:'—',orden:2};
+  const pagadoMes=p.ultimo_pago&&p.ultimo_pago.startsWith(monthKey(new Date()));
+  if(d<0)return{cls:'urgent',label:'Vencido',orden:0,d};
+  if(d===0)return{cls:'urgent',label:'Hoy',orden:0,d};
+  if(pagadoMes&&d>DIAS_AVISO)return{cls:'paid',label:'Pagado ✓',orden:1,d};
+  if(d<=3)return{cls:'urgent',label:`${d}d`,orden:0,d};
+  if(d<=10)return{cls:'soon',label:`${d}d`,orden:1,d};
+  return{cls:'ok',label:`${d}d`,orden:1,d};
 }
 
 function renderPagos(){
   const el=document.getElementById('view-pagos');
-  const pendientes=DB.pagos_programados.filter(p=>!isPagadoEsteMes(p));
-  const totalPend=sum(pendientes,'monto');
+  const activos=DB.pagos_programados.filter(p=>p.pagado!=='Si');
+  const pronto=activos.filter(p=>{const d=daysUntil(p.fecha_pago);return d!==null&&d<=DIAS_AVISO;});
+  const mesActual=monthKey(new Date());
+  const delMes=activos.filter(p=>(p.fecha_pago||'')<=mesActual+'-31');
+  const lista=[...DB.pagos_programados].sort((a,b)=>{
+    const ea=pagoEstado(a),eb=pagoEstado(b);
+    return ea.orden-eb.orden||(a.fecha_pago||'').localeCompare(b.fecha_pago||'');
+  });
   el.innerHTML=`
     <div class="page-header">
       <div>
         <div class="page-title">Pagos</div>
-        <div class="page-sub">${pendientes.length>0
-          ?`${pendientes.length} pendiente${pendientes.length===1?'':'s'} · <strong style="color:var(--red)">${fmt(totalPend)}</strong>`
-          :'✅ Todo al día'}</div>
+        <div class="page-sub">${pronto.length>0
+          ?`${pronto.length} por pagar pronto · <strong style="color:var(--red)">${fmt(sum(pronto,'monto'))}</strong>`
+          :'✅ Nada urgente'}${delMes.length?` · falta este mes ${fmt(sum(delMes,'monto'))}`:''}</div>
       </div>
       <button class="btn btn-blue btn-sm" onclick="openSheet('pagos_programados')"><i data-lucide="plus"></i></button>
     </div>
-    ${DB.pagos_programados.length
-      ?`<div class="pay-list">${DB.pagos_programados
-          .sort((a,b)=>{const aP=isPagadoEsteMes(a),bP=isPagadoEsteMes(b);
-            if(aP&&!bP)return 1;if(!aP&&bP)return-1;
-            return(a.fecha_pago||'').localeCompare(b.fecha_pago||'');
-          }).map(payItem).join('')}</div>`
+    ${lista.length
+      ?`<div class="pay-list">${lista.map(payItem).join('')}</div>`
       :emptyState('📅','Sin pagos programados',
-          'Agrega arriendos, suscripciones o\ncualquier pago recurrente.',
+          'Agrega arriendo, mercado, servicios,\nsuscripciones o cualquier pago que se repita.',
           'Programar',"openSheet('pagos_programados')")}
   `;
-  lucide.createIcons();
+}
+
+function duracionTexto(p){
+  if(p.recurrencia==='Única vez'||!p.recurrencia)return 'Una vez';
+  if(p.duracion==='Hasta una fecha'&&p.fecha_fin)return `${p.recurrencia} hasta ${fmtDate(p.fecha_fin)}`;
+  if(p.duracion==='Un número de pagos'&&p.veces_total)return `${p.recurrencia} · ${parseInt(p.veces_pagadas)||0} de ${p.veces_total}`;
+  return `${p.recurrencia} · siempre`;
 }
 
 function payItem(p){
-  const pagadoMes=isPagadoEsteMes(p), esUnica=p.recurrencia==='Única vez'||!p.recurrencia;
-  const d=daysUntil(p.fecha_pago);
-  let badgeCls='ok',badgeLabel='Pendiente';
-  if(pagadoMes&&esUnica){badgeCls='paid';badgeLabel='Pagado ✓';}
-  else if(pagadoMes){badgeCls='paid';badgeLabel='Pagado ✓';}
-  else if(d!==null&&d<0){badgeCls='urgent';badgeLabel='Vencido';}
-  else if(d!==null&&d<=3){badgeCls='urgent';badgeLabel=`${d}d`;}
-  else if(d!==null&&d<=10){badgeCls='soon';badgeLabel=`${d}d`;}
-  else if(d===null){badgeCls='gray';badgeLabel='—';}
-
-  return`<div class="pay-item">
+  const est=pagoEstado(p), terminado=p.pagado==='Si';
+  return`<div class="pay-item${terminado?' done':''}">
     <div class="pay-ico">${catIcon(p.categoria)}</div>
     <div class="pay-info">
-      <div class="pay-name">${p.descripcion||'Pago'}</div>
-      <div class="pay-date">${fmtDateShort(p.fecha_pago)} · ${p.recurrencia||'—'}
+      <div class="pay-name">${esc(p.descripcion||'Pago')}</div>
+      <div class="pay-date">${terminado?'':fmtDateShort(p.fecha_pago)+' · '}${esc(duracionTexto(p))}
         ${p.ultimo_pago?`· <span style="color:var(--green);font-size:10px">Último: ${fmtDateShort(p.ultimo_pago)}</span>`:''}
+        ${p.olvidado&&p.olvidado===p.fecha_pago?` · <span style="font-size:10px" title="Aviso olvidado">🔕</span>`:''}
       </div>
     </div>
-    <div class="pay-actions">
-      <button class="tx-btn edit" onclick="editRow('pagos_programados','${p.id}')"><i data-lucide="pencil"></i></button>
-      <button class="tx-btn" onclick="deleteRow('pagos_programados','${p.id}')"><i data-lucide="trash-2"></i></button>
-    </div>
-    <div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px;min-width:0">
+    <div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px;min-width:0;flex-shrink:0">
       <div style="display:flex;align-items:center;gap:8px">
-        <span class="pay-badge ${badgeCls}">${badgeLabel}</span>
-        <div class="pay-amount">${fmt(p.monto)}</div>
+        <span class="pay-badge ${est.cls}">${est.label}</span>
+        <div class="pay-amount">${p.tipo_monto==='Variable'?'≈':''}${fmt(p.monto)}</div>
       </div>
-      ${!pagadoMes
-        ?`<button class="btn btn-green btn-sm" onclick="pagarEsteMes('${p.id}')"><i data-lucide="check"></i> ${esUnica?'Marcar pagado':'Pagar este mes'}</button>`
-        :`<span style="font-size:11px;color:var(--green)">✓ Pagado este mes</span>`}
+      <div style="display:flex;gap:6px">
+        <button class="tx-btn edit" onclick="editRow('pagos_programados','${p.id}')" title="Editar"><i data-lucide="pencil"></i></button>
+        <button class="tx-btn" onclick="deleteRow('pagos_programados','${p.id}')" title="Eliminar"><i data-lucide="trash-2"></i></button>
+      ${terminado?'':`
+        ${p.recurrencia&&p.recurrencia!=='Única vez'?`<button class="btn btn-gray btn-sm" onclick="omitirPago('${p.id}')" title="Saltar esta fecha sin pagar"><i data-lucide="skip-forward"></i></button>`:''}
+        <button class="btn btn-green btn-sm" onclick="openPagoProgramado('${p.id}')"><i data-lucide="check"></i> Pagar</button>`}
+      </div>
     </div>
   </div>`;
+}
+
+// Avanza a la siguiente fecha y marca como terminado si se acabó la duración
+function avanzarPago(p, pagadoAhora){
+  const veces=(parseInt(p.veces_pagadas)||0)+(pagadoAhora?1:0);
+  const ch={veces_pagadas:veces,olvidado:null};
+  if(p.recurrencia==='Única vez'||!p.recurrencia){ch.pagado='Si';return ch;}
+  const sig=siguienteFecha(p.fecha_pago,p.recurrencia,p.dia_ancla||diaDe(p.fecha_pago));
+  ch.fecha_pago=sig;
+  if(p.duracion==='Un número de pagos'&&parseInt(p.veces_total)&&veces>=parseInt(p.veces_total))ch.pagado='Si';
+  if(p.duracion==='Hasta una fecha'&&p.fecha_fin&&sig>p.fecha_fin)ch.pagado='Si';
+  return ch;
+}
+
+function openPagoProgramado(id){
+  const p=DB.pagos_programados.find(x=>x.id===id); if(!p)return;
+  editId=id; editSection='pagos_programados';
+  const variable=p.tipo_monto==='Variable';
+  const repite=p.recurrencia&&p.recurrencia!=='Única vez';
+  document.getElementById('sheet-body').innerHTML=`
+    <div class="sheet-title">✅ Registrar pago</div>
+    <div class="sheet-sub">${esc(p.descripcion||'Pago')} · tocaba el ${fmtDate(p.fecha_pago)}</div>
+    <form id="sh-form" onsubmit="savePagoProgramado(event)">
+      <div class="form-group"><label class="form-label">Valor pagado${variable?' (cambia cada vez)':''}</label>
+        <input type="text" inputmode="decimal" name="monto" class="form-control amount" value="${variable?'':esc(p.monto)}" placeholder="${variable?'Último: '+esc(p.monto||0):'0'}" required></div>
+      <div class="form-row">
+        <div class="form-group"><label class="form-label">Fecha</label>
+          <input type="date" name="fecha" class="form-control" value="${hoyLocal()}" required></div>
+        <div class="form-group"><label class="form-label">Forma de pago</label>
+          <select name="forma_pago" class="form-control">${['Transferencia','Débito','Efectivo','Crédito','Nequi/Daviplata'].map(o=>`<option>${o}</option>`).join('')}</select></div>
+      </div>
+      <div class="amort-footer">Queda registrado en Gastos${repite?` y el próximo aviso pasa al ${fmtDate(siguienteFecha(p.fecha_pago,p.recurrencia,p.dia_ancla||diaDe(p.fecha_pago)))}`:''}.</div>
+      <div class="form-actions">
+        <button type="button" class="btn btn-gray" onclick="closeSheet()">Cancelar</button>
+        <button type="submit" class="btn btn-green">Registrar</button>
+      </div>
+    </form>`;
+  document.getElementById('overlay').classList.remove('hidden');
+}
+
+async function savePagoProgramado(e){
+  e.preventDefault();
+  const f=e.target; f.querySelector('[type=submit]').disabled=true;
+  const p=DB.pagos_programados.find(x=>x.id===editId); if(!p)return closeSheet();
+  const monto=parseMoney(f.monto.value), fecha=f.fecha.value||hoyLocal();
+  const ch=avanzarPago(p,true);
+  ch.ultimo_pago=fecha;
+  ch.historial=[...(p.historial||[]),{fecha,monto,correspondia:p.fecha_pago}];
+  if(p.tipo_monto==='Variable')ch.monto=monto; // la próxima vez sugiere el último valor
+  await dbUpdate('pagos_programados',p.id,ch);
+  await dbPut('gastos',{fecha,descripcion:p.descripcion||'Pago programado',monto,
+    categoria:p.categoria||'Otro',forma_pago:f.forma_pago.value});
+  closeSheet();toast(ch.pagado==='Si'?'✅ Pagado · ya no se repite':'✅ Pago registrado en Gastos');render(currentView);
+}
+
+async function omitirPago(id){
+  const p=DB.pagos_programados.find(x=>x.id===id); if(!p)return;
+  const sig=siguienteFecha(p.fecha_pago,p.recurrencia,p.dia_ancla||diaDe(p.fecha_pago));
+  if(!confirm(`¿Saltar el pago del ${fmtDate(p.fecha_pago)} sin registrar gasto? El próximo será el ${fmtDate(sig)}.`))return;
+  await dbUpdate('pagos_programados',id,avanzarPago(p,false));
+  toast('⏭️ Fecha saltada');render(currentView);
 }
 
 // ── PATRIMONIO ─────────────────────────────────────────────────
@@ -449,7 +990,6 @@ function renderPatrimonio(){
         }).join('')}</div>`
       :emptyState('📈','Sin inversiones','Registra acciones, CDTs, cripto.','Agregar',"openSheet('inversiones')")}
   `;
-  lucide.createIcons();
 }
 
 function patriItem(r,ico,field,meta,extra=''){
@@ -457,8 +997,8 @@ function patriItem(r,ico,field,meta,extra=''){
   return`<div class="patr-item">
     <div class="patr-ico ${ico}">${ico==='sav'?'💵':'📊'}</div>
     <div class="patr-info">
-      <div class="patr-name">${r.nombre||r.descripcion||'—'}</div>
-      <div class="patr-meta">${meta}${(r.fecha_inicio||r.fecha)?' · '+fmtDateShort(r.fecha_inicio||r.fecha):''}</div>
+      <div class="patr-name">${esc(r.nombre||r.descripcion||'—')}</div>
+      <div class="patr-meta">${esc(meta)}${(r.fecha_inicio||r.fecha)?' · '+fmtDateShort(r.fecha_inicio||r.fecha):''}</div>
     </div>
     <div class="patr-btns">
       <button class="tx-btn edit" onclick="editRow('${section}','${r.id}')"><i data-lucide="pencil"></i></button>
@@ -468,12 +1008,9 @@ function patriItem(r,ico,field,meta,extra=''){
   </div>`;
 }
 
-// ── CHARTS ─────────────────────────────────────────────────────
+// ── GRÁFICAS ───────────────────────────────────────────────────
 function getLast6(){
-  return Array.from({length:6},(_,i)=>{
-    const d=new Date(navMonth.getFullYear(),navMonth.getMonth()-5+i,1);
-    return monthKey(d);
-  });
+  return Array.from({length:6},(_,i)=>monthKey(new Date(navMonth.getFullYear(),navMonth.getMonth()-5+i,1)));
 }
 function destroyChart(id){if(charts[id]){charts[id].destroy();delete charts[id];}}
 function drawBars(){
@@ -493,11 +1030,13 @@ function drawBars(){
   }}});
 }
 function drawDonut(){
+  const ym=monthKey(navMonth);
   const cats={};
-  DB.gastos.forEach(g=>{const k=g.categoria||'Otro';cats[k]=(cats[k]||0)+(parseFloat(g.monto)||0);});
+  DB.gastos.filter(g=>(g.fecha||'').startsWith(ym)).forEach(g=>{const k=g.categoria||'Otro';cats[k]=(cats[k]||0)+(parseFloat(g.monto)||0);});
   const keys=Object.keys(cats).sort((a,b)=>cats[b]-cats[a]).slice(0,6);
   destroyChart('ch-donut');
-  const ctx=document.getElementById('ch-donut');if(!ctx||!keys.length)return;
+  const ctx=document.getElementById('ch-donut');if(!ctx)return;
+  if(!keys.length){ctx.replaceWith(Object.assign(document.createElement('div'),{className:'amort-footer',textContent:'Sin gastos este mes'}));return;}
   charts['ch-donut']=new Chart(ctx,{type:'doughnut',
     data:{labels:keys,datasets:[{data:keys.map(k=>cats[k]),
       backgroundColor:['#007AFF','#34C759','#FF3B30','#FF9500','#AF52DE','#32ADE6'],
@@ -508,7 +1047,7 @@ function drawDonut(){
     }}});
 }
 
-// ── SHEET ──────────────────────────────────────────────────────
+// ── HOJA (FORMULARIOS) ─────────────────────────────────────────
 function overlayClick(e){if(e.target===e.currentTarget)closeSheet();}
 
 function openTypePicker(){
@@ -524,26 +1063,25 @@ function openTypePicker(){
       </button>
     </div>
     <div class="type-row">
-      <button class="type-mini" onclick="openSheet('creditos')"><span class="e">💳</span> Crédito</button>
-      <button class="type-mini" onclick="openSheet('pagos_programados')"><span class="e">📅</span> Pago prog.</button>
+      <button class="type-mini" onclick="openSheet('creditos')"><span class="e">💳</span> Crédito o préstamo</button>
+      <button class="type-mini" onclick="openSheet('pagos_programados')"><span class="e">📅</span> Pago fijo</button>
       <button class="type-mini" onclick="openSheet('ahorros')"><span class="e">🏦</span> Ahorro</button>
       <button class="type-mini" onclick="openSheet('inversiones')"><span class="e">📈</span> Inversión</button>
     </div>
   `;
   document.getElementById('overlay').classList.remove('hidden');
-  lucide.createIcons();
 }
 
-const GAS_CATS=['Alimentación','Transporte','Salud','Educación','Entretenimiento',
+const GAS_CATS=['Mercado','Alimentación','Transporte','Salud','Educación','Entretenimiento',
   'Ropa','Hogar','Tecnología','Deporte','Mascotas','Arriendo gasto',
   'Energía','Agua','Gas','Internet','Teléfono','TV/Streaming','Celular','Suscripción',
-  'Cuota','Impuesto','Otro'];
+  'Cuota','Préstamo','Abono crédito','Impuesto','Otro'];
 
 const FORM_CFG={
   ingresos:{title:'💰 Ingreso',editTitle:'✏️ Editar ingreso',sub:'¿Cuánto recibiste?',fields:[
     {name:'monto',label:'Monto',type:'money',placeholder:'0',required:true},
     {name:'descripcion',label:'Descripción',type:'text',placeholder:'¿De dónde?',required:true},
-    {name:'categoria',label:'Categoría',type:'select',options:['Salario','Freelance','Honorarios','Arriendo ingreso','Dividendos','Bono','Otro']},
+    {name:'categoria',label:'Categoría',type:'select',options:['Salario','Freelance','Honorarios','Arriendo ingreso','Dividendos','Bono','Préstamo','Otro']},
     {name:'fecha',label:'Fecha',type:'date',required:true},
     {name:'fuente',label:'Empresa / Fuente',type:'text',placeholder:'Opcional'},
   ]},
@@ -569,12 +1107,16 @@ const FORM_CFG={
     {name:'fecha_inicio',label:'Fecha inicio',type:'date'},
   ]},
   creditos:{title:'💳 Crédito',editTitle:'✏️ Editar crédito',sub:'',fields:'CREDITO_ESPECIAL'},
-  pagos_programados:{title:'📅 Pago programado',editTitle:'✏️ Editar pago',sub:'Pago recurrente o futuro',fields:[
-    {name:'monto',label:'Monto',type:'money',placeholder:'0',required:true},
-    {name:'descripcion',label:'Descripción',type:'text',placeholder:'¿Qué vas a pagar?',required:true},
-    {name:'fecha_pago',label:'Fecha de pago',type:'date',required:true},
-    {name:'categoria',label:'Categoría',type:'select',options:['Arriendo gasto','Cuota','Energía','Agua','Gas','Internet','Teléfono','TV/Streaming','Celular','Suscripción','Impuesto','Otro']},
-    {name:'recurrencia',label:'Recurrencia',type:'select',options:['Única vez','Mensual','Bimestral','Trimestral','Semestral','Anual']},
+  pagos_programados:{title:'📅 Pago fijo o periódico',editTitle:'✏️ Editar pago',sub:'Arriendo, mercado, servicios, suscripciones…',fields:[
+    {name:'monto',label:'Monto (aproximado si cambia)',type:'money',placeholder:'0',required:true},
+    {name:'descripcion',label:'Descripción',type:'text',placeholder:'Arriendo, mercado…',required:true},
+    {name:'categoria',label:'Categoría',type:'select',options:['Arriendo gasto','Mercado','Cuota','Préstamo','Energía','Agua','Gas','Internet','Teléfono','TV/Streaming','Celular','Suscripción','Educación','Salud','Transporte','Impuesto','Otro']},
+    {name:'tipo_monto',label:'El valor es',type:'select',options:['Fijo','Variable']},
+    {name:'fecha_pago',label:'Próxima fecha de pago',type:'date',required:true},
+    {name:'recurrencia',label:'Se repite',type:'select',options:RECURRENCIAS,default:'Mensual'},
+    {name:'duracion',label:'¿Hasta cuándo?',type:'select',options:['Siempre','Hasta una fecha','Un número de pagos'],showIf:{recurrencia:'!Única vez'}},
+    {name:'fecha_fin',label:'Último pago',type:'date',showIf:{duracion:'Hasta una fecha',recurrencia:'!Única vez'},noDefault:true},
+    {name:'veces_total',label:'Número de pagos en total',type:'text',inputmode:'numeric',placeholder:'12',showIf:{duracion:'Un número de pagos',recurrencia:'!Única vez'}},
   ]}
 };
 
@@ -586,120 +1128,51 @@ function openSheet(section,row=null){
     let html='',i=0;
     while(i<cfg.fields.length){
       const f=cfg.fields[i];
-      if(f.type==='money'){html+=buildField(f,row,'big');i++;}
+      if(f.type==='money'||f.showIf){html+=buildField(f,row,f.type==='money'?'big':'');i++;}
       else{
         const next=cfg.fields[i+1];
-        if(next&&next.type!=='money'){html+=`<div class="form-row">${buildField(f,row)}${buildField(next,row)}</div>`;i+=2;}
+        if(next&&next.type!=='money'&&!next.showIf){html+=`<div class="form-row">${buildField(f,row)}${buildField(next,row)}</div>`;i+=2;}
         else{html+=buildField(f,row);i++;}
       }
     }
     document.getElementById('sheet-body').innerHTML=`
       <div class="sheet-title">${row?cfg.editTitle:cfg.title}</div>
       <div class="sheet-sub">${cfg.sub}</div>
-      <form id="sh-form" onsubmit="saveForm(event)">
+      <form id="sh-form" onsubmit="saveForm(event)" onchange="aplicarShowIf()">
         ${html}
         <div class="form-actions">
           <button type="button" class="btn btn-gray" onclick="closeSheet()">Cancelar</button>
           <button type="submit" class="btn btn-blue">${row?'Guardar cambios':'Guardar'}</button>
         </div>
       </form>`;
+    document.querySelectorAll('#sh-form input[type="date"]:not([data-nodefault])').forEach(inp=>{if(!inp.value)inp.value=hoyLocal();});
+    aplicarShowIf();
   }
-  document.querySelectorAll('#sh-form input[type="date"]').forEach(inp=>{if(!inp.value)inp.value=new Date().toISOString().slice(0,10);});
   document.getElementById('overlay').classList.remove('hidden');
   lucide.createIcons();
 }
 
-function renderCreditoForm(row){
-  const v=field=>row?(row[field]||''):'';
-  document.getElementById('sheet-body').innerHTML=`
-    <div class="sheet-title">${row?'✏️ Editar crédito':'💳 Nuevo crédito'}</div>
-    <div class="sheet-sub">Fechas y cuota se calculan automáticamente</div>
-    <form id="sh-form" onsubmit="saveFormCredito(event)">
-      <div class="form-row">
-        <div class="form-group"><label class="form-label">Nombre</label>
-          <input type="text" name="nombre" class="form-control" value="${v('nombre')}" placeholder="Crédito libre" required></div>
-        <div class="form-group"><label class="form-label">Banco</label>
-          <input type="text" name="entidad" class="form-control" value="${v('entidad')}" placeholder="Bancolombia" required></div>
-      </div>
-      <div class="calc-box">
-        <div class="calc-title">📐 Calculadora</div>
-        <div class="form-group"><label class="form-label">Monto del crédito</label>
-          <input type="text" inputmode="numeric" id="calc-monto" class="form-control amount" value="${v('monto_total')}" placeholder="0" oninput="recalcCredito()"></div>
-        <div class="form-row">
-          <div class="form-group"><label class="form-label">Tasa mensual (%)</label>
-            <input type="text" inputmode="decimal" id="calc-tasa" class="form-control" value="${v('tasa_interes')}" placeholder="1.5" oninput="recalcCredito()"></div>
-          <div class="form-group"><label class="form-label">Total cuotas</label>
-            <input type="text" inputmode="numeric" id="calc-cuotas" class="form-control" value="${v('cuotas_totales')}" placeholder="36" oninput="recalcCredito()"></div>
-        </div>
-        <div class="form-row">
-          <div class="form-group"><label class="form-label">Fecha desembolso</label>
-            <input type="date" id="calc-fecha-inicio" name="fecha_inicio" class="form-control" value="${v('fecha_inicio')}" onchange="recalcCredito()"></div>
-          <div class="form-group"><label class="form-label">Cuotas pagadas</label>
-            <input type="text" inputmode="numeric" id="calc-pagadas" name="cuotas_pagadas" class="form-control" value="${v('cuotas_pagadas')||'0'}" placeholder="0" oninput="recalcCredito()"></div>
-        </div>
-        <div id="calc-result" class="calc-result hidden"></div>
-      </div>
-      <div class="form-row">
-        <div class="form-group"><label class="form-label">Cuota mensual <span style="color:var(--blue);font-size:9px">(auto)</span></label>
-          <input type="text" name="valor_cuota" id="calc-cuota-out" class="form-control" value="${v('valor_cuota')}" readonly style="background:var(--blue-l);color:var(--blue);font-weight:700"></div>
-        <div class="form-group"><label class="form-label">Próx. pago <span style="color:var(--blue);font-size:9px">(auto)</span></label>
-          <input type="date" name="fecha_proximo_pago" id="calc-fecha-pago" class="form-control" value="${v('fecha_proximo_pago')}" readonly style="background:var(--blue-l);color:var(--blue);font-weight:700"></div>
-      </div>
-      <input type="hidden" name="monto_total" id="h-monto">
-      <input type="hidden" name="tasa_interes" id="h-tasa">
-      <input type="hidden" name="cuotas_totales" id="h-cuotas">
-      <input type="hidden" name="saldo_pendiente" id="h-saldo">
-      <div class="form-actions">
-        <button type="button" class="btn btn-gray" onclick="closeSheet()">Cancelar</button>
-        <button type="submit" class="btn btn-blue">${row?'Guardar':'Guardar crédito'}</button>
-      </div>
-    </form>`;
-  const fi=document.getElementById('calc-fecha-inicio');
-  if(fi&&!fi.value)fi.value=new Date().toISOString().slice(0,10);
-  if(row)setTimeout(recalcCredito,100);
-}
-
-function recalcCredito(){
-  const monto=parseMoney(document.getElementById('calc-monto')?.value);
-  const tasa=parseFloat((document.getElementById('calc-tasa')?.value||'').replace(',','.'))||0;
-  const cuotas=parseInt(document.getElementById('calc-cuotas')?.value)||0;
-  const pagadas=parseInt(document.getElementById('calc-pagadas')?.value)||0;
-  const fechaInicioStr=document.getElementById('calc-fecha-inicio')?.value;
-  document.getElementById('h-monto').value=monto;
-  document.getElementById('h-tasa').value=tasa;
-  document.getElementById('h-cuotas').value=cuotas;
-  if(fechaInicioStr&&cuotas>0){
-    const inicio=new Date(fechaInicioStr+'T12:00:00');
-    const proxPago=new Date(inicio); proxPago.setMonth(proxPago.getMonth()+pagadas);
-    if(proxPago<=new Date())proxPago.setMonth(proxPago.getMonth()+1);
-    const el=document.getElementById('calc-fecha-pago');
-    if(el)el.value=proxPago.toISOString().slice(0,10);
-  }
-  if(!monto||!cuotas){document.getElementById('calc-result').classList.add('hidden');return;}
-  const am=calcAmortizacion(monto,tasa,cuotas,pagadas);
-  document.getElementById('calc-cuota-out').value=Math.round(am.cuota);
-  document.getElementById('h-saldo').value=Math.round(am.saldo);
-  const result=document.getElementById('calc-result');
-  result.classList.remove('hidden');
-  result.innerHTML=`
-    <div class="calc-preview">
-      <div class="calc-prev-item"><div class="calc-prev-l">Cuota</div><div class="calc-prev-v blue">${fmt(am.cuota)}</div></div>
-      <div class="calc-prev-item"><div class="calc-prev-l">Total</div><div class="calc-prev-v">${fmt(am.totalPagar)}</div></div>
-      <div class="calc-prev-item"><div class="calc-prev-l">Intereses</div><div class="calc-prev-v red">${fmt(am.totalInteresTotal)}</div></div>
-      <div class="calc-prev-item"><div class="calc-prev-l">Saldo hoy</div><div class="calc-prev-v">${fmt(am.saldo)}</div></div>
-    </div>`;
+function aplicarShowIf(){
+  const f=document.getElementById('sh-form'); if(!f)return;
+  f.querySelectorAll('[data-showif]').forEach(w=>{
+    const cond=JSON.parse(w.dataset.showif);
+    const ok=Object.entries(cond).every(([k,v])=>{
+      const val=f.elements[k]?.value;
+      return v.startsWith('!')?val!==v.slice(1):val===v;
+    });
+    w.style.display=ok?'':'none';
+    w.querySelectorAll('input,select').forEach(i=>i.disabled=!ok);
+  });
 }
 
 function buildField(f,row,size=''){
-  const val=row?(row[f.name]??''):'';
+  const val=row?(row[f.name]??''):(f.default??'');
   const cls=`form-control${size==='big'?' amount':''}`;
   const req=f.required?'required':'';
-  if(f.type==='select')return`<div class="form-group"><label class="form-label">${f.label}</label>
-    <select name="${f.name}" class="form-control" ${req}>${f.options.map(o=>`<option value="${o}"${o===val?' selected':''}>${o}</option>`).join('')}</select></div>`;
-  if(f.type==='money')return`<div class="form-group"><label class="form-label">${f.label}</label>
-    <input type="text" inputmode="numeric" name="${f.name}" class="${cls}" value="${val}" ${req} placeholder="${f.placeholder||'0'}"></div>`;
-  return`<div class="form-group"><label class="form-label">${f.label}</label>
-    <input type="${f.type}" name="${f.name}" class="${cls}" value="${val}" ${req} ${f.placeholder?`placeholder="${f.placeholder}"`:''} ></div>`;
+  const wrap=inner=>`<div class="form-group"${f.showIf?` data-showif="${esc(JSON.stringify(f.showIf))}"`:''}><label class="form-label">${f.label}</label>${inner}</div>`;
+  if(f.type==='select')return wrap(`<select name="${f.name}" class="form-control" ${req}>${f.options.map(o=>`<option value="${esc(o)}"${o===val?' selected':''}>${esc(o)}</option>`).join('')}</select>`);
+  if(f.type==='money')return wrap(`<input type="text" inputmode="decimal" name="${f.name}" class="${cls}" value="${esc(val)}" ${req} placeholder="${f.placeholder||'0'}">`);
+  return wrap(`<input type="${f.type}" name="${f.name}" class="${cls}" value="${esc(val)}" ${req} ${f.inputmode?`inputmode="${f.inputmode}"`:''} ${f.noDefault?'data-nodefault':''} ${f.placeholder?`placeholder="${f.placeholder}"`:''}>`);
 }
 
 function closeSheet(){
@@ -710,73 +1183,196 @@ function closeSheet(){
 async function saveForm(e){
   e.preventDefault();
   const data={};
-  new FormData(document.getElementById('sh-form')).forEach((v,k)=>data[k]=v);
+  new FormData(document.getElementById('sh-form')).forEach((v,k)=>data[k]=typeof v==='string'?v.trim():v);
   ['monto','meta','monto_inicial','monto_actual'].forEach(k=>{if(data[k]!==undefined)data[k]=parseMoney(data[k]);});
-  if(editId){await dbUpdate(editSection,editId,data);toast('✅ Guardado');}
-  else{await dbPut(editSection,data);toast('✅ Registrado');}
+  if(editSection==='pagos_programados'){
+    data.dia_ancla=diaDe(data.fecha_pago);
+    if(data.recurrencia==='Única vez'){data.duracion='';}
+    if(data.veces_total!==undefined)data.veces_total=parseInt(data.veces_total)||null;
+    const old=editId?DB.pagos_programados.find(p=>p.id===editId):null;
+    // Al editar un pago terminado con una fecha nueva, vuelve a estar activo
+    if(old&&old.pagado==='Si'&&data.fecha_pago!==old.fecha_pago)data.pagado='';
+    if(old&&old.fecha_pago!==data.fecha_pago)data.olvidado=null;
+  }
+  try{
+    if(editId){await dbUpdate(editSection,editId,data);toast('✅ Guardado');}
+    else{await dbPut(editSection,data);toast('✅ Registrado');}
+  }catch(err){toast('❌ No se pudo guardar: '+(err.message||err),'err');return;}
   closeSheet();render(currentView);
 }
 
-async function saveFormCredito(e){
-  e.preventDefault();
-  const data={};
-  new FormData(document.getElementById('sh-form')).forEach((v,k)=>data[k]=v);
-  ['monto_total','valor_cuota','tasa_interes','saldo_pendiente','cuotas_totales','cuotas_pagadas'].forEach(k=>{
-    if(data[k])data[k]=parseMoney(data[k]);
-  });
-  if(!data.saldo_pendiente||data.saldo_pendiente===0)data.saldo_pendiente=data.monto_total;
-  if(editId){await dbUpdate('creditos',editId,data);toast('✅ Crédito actualizado');}
-  else{await dbPut('creditos',data);toast('✅ Crédito registrado');}
-  closeSheet();render(currentView);
+// ── ACCIONES Y DATOS ───────────────────────────────────────────
+async function dbPut(section, data) {
+  await DB_API.put(section, data);
+  DB = await DB_API.loadAllData();
+}
+async function dbUpdate(section, id, changes) {
+  const existing = (DB[section]||[]).find(r=>r.id===id);
+  if (!existing) return;
+  await DB_API.put(section, { ...existing, ...changes });
+  DB = await DB_API.loadAllData();
+}
+async function dbDelete(section, id) {
+  await DB_API.remove(section, id);
+  DB = await DB_API.loadAllData();
 }
 
-// ── ACCIONES ───────────────────────────────────────────────────
 function editRow(section,id){
   const row=(DB[section]||[]).find(r=>r.id===id);
   if(row)openSheet(section,row);
 }
 
 async function deleteRow(section,id){
-  if(!confirm('¿Eliminar?'))return;
+  if(!confirm('¿Eliminar este registro?'))return;
   await dbDelete(section,id);
   toast('🗑️ Eliminado');render(currentView);
 }
 
-async function pagarEsteMes(id){
-  const p=DB.pagos_programados.find(x=>x.id===id); if(!p)return;
-  const hoy=new Date().toISOString().slice(0,10);
-  const esUnica=p.recurrencia==='Única vez'||!p.recurrencia;
-  const updates={ultimo_pago:hoy};
-  if(esUnica)updates.pagado='Si';
-  else updates.fecha_pago=nextMonthDate(p.fecha_pago)||hoy;
-  await dbUpdate('pagos_programados',id,updates);
-  await dbPut('gastos',{fecha:p.fecha_pago||hoy,descripcion:p.descripcion||'Pago programado',
-    monto:parseMoney(p.monto),categoria:p.categoria||'Otro',forma_pago:'Transferencia'});
-  toast('✅ Pago registrado en Gastos');render(currentView);
+// ── AJUSTES: cuenta, avisos, calendario, copias ────────────────
+async function openAjustes(){
+  const user=DB_API.enabled?await DB_API.currentUser():null;
+  const st=DB_API.syncState;
+  const pend=await DB_API.pendientes();
+  const notif=('Notification' in window)?Notification.permission:'no';
+  document.getElementById('sheet-body').innerHTML=`
+    <div class="sheet-title">⚙️ Ajustes</div>
+    <div class="settings-list">
+      <div class="settings-group">
+        <div class="settings-h">Cuenta y sincronización</div>
+        ${DB_API.enabled?`
+          <div class="settings-row"><span>Sesión</span><strong>${esc(user?.email||'—')}</strong></div>
+          <div class="settings-row"><span>Estado</span><strong>${{idle:'Sin sincronizar',syncing:'Sincronizando…',ok:'Sincronizado',error:'Error',offline:'Sin conexión'}[st.status]||st.status}${st.last?` · ${st.last.toLocaleTimeString('es-CO',{hour:'2-digit',minute:'2-digit'})}`:''}</strong></div>
+          ${pend?`<div class="settings-row"><span>Cambios por subir</span><strong>${pend}</strong></div>`:''}
+          ${st.error?`<div class="amort-footer" style="color:var(--red)">${esc(st.error)}</div>`:''}
+          <button class="btn btn-gray btn-full" onclick="syncManual()"><i data-lucide="refresh-cw"></i> Sincronizar ahora</button>
+          <button class="btn btn-gray btn-full" onclick="cerrarSesion()"><i data-lucide="log-out"></i> Cerrar sesión</button>`
+        :`<div class="amort-footer">Modo local: los datos están solo en este dispositivo. Haz copias de seguridad seguido.</div>`}
+      </div>
+      <div class="settings-group">
+        <div class="settings-h">Recordatorios</div>
+        <div class="amort-footer">La app te avisa ${DIAS_AVISO} días antes de cada pago y sigue avisando hasta que lo pagues o pulses "Olvidar". Para que el celular te avise aunque la app esté cerrada, agrega los pagos a tu calendario.</div>
+        ${notif==='no'?'':notif==='granted'?'<div class="settings-row"><span>Notificación al abrir la app</span><strong>Activada</strong></div>'
+          :`<button class="btn btn-gray btn-full" onclick="activarNotificaciones()"><i data-lucide="bell"></i> Activar notificaciones</button>`}
+        <button class="btn btn-blue btn-full" onclick="exportarCalendario()"><i data-lucide="calendar-plus"></i> Agregar pagos al calendario</button>
+      </div>
+      <div class="settings-group">
+        <div class="settings-h">Copias de seguridad</div>
+        <button class="btn btn-gray btn-full" onclick="exportarBackup()"><i data-lucide="download"></i> Descargar copia (JSON)</button>
+        <label class="btn btn-gray btn-full"><i data-lucide="upload"></i> Restaurar copia
+          <input type="file" accept=".json,application/json" style="display:none" onchange="importarBackup(event)"></label>
+        <button class="btn btn-gray btn-full" onclick="exportarCSV()"><i data-lucide="file-spreadsheet"></i> Exportar para Excel (CSV)</button>
+      </div>
+    </div>
+    <div class="form-actions"><button type="button" class="btn btn-gray btn-full" onclick="closeSheet()">Cerrar</button></div>`;
+  document.getElementById('overlay').classList.remove('hidden');
+  lucide.createIcons();
 }
 
-async function pagarCuota(id){
-  const c=DB.creditos.find(x=>x.id===id); if(!c)return;
-  const monto=parseFloat(c.monto_total)||0, tasa=parseFloat(c.tasa_interes)||0;
-  const nCuotas=parseInt(c.cuotas_totales)||0, pagadas=parseInt(c.cuotas_pagadas)||0;
-  const cuota=parseFloat(c.valor_cuota)||0, saldo=parseFloat(c.saldo_pendiente)||0;
-  let nuevoSaldo;
-  if(monto>0&&nCuotas>0){const am=calcAmortizacion(monto,tasa,nCuotas,pagadas+1);nuevoSaldo=Math.max(0,am.saldo);}
-  else nuevoSaldo=Math.max(0,saldo-cuota);
-  await dbUpdate('creditos',id,{saldo_pendiente:Math.round(nuevoSaldo),cuotas_pagadas:pagadas+1,
-    fecha_proximo_pago:nuevoSaldo>0?nextMonthDate(c.fecha_proximo_pago):c.fecha_proximo_pago});
-  await dbPut('gastos',{fecha:new Date().toISOString().slice(0,10),descripcion:`Cuota: ${c.nombre}`,
-    monto:cuota,categoria:'Cuota',forma_pago:'Débito'});
-  toast(`💳 Cuota pagada · Saldo: ${fmt(nuevoSaldo)}`);render(currentView);
+async function syncManual(){
+  toast('🔄 Sincronizando…');
+  await syncAndRefresh();
+  const st=DB_API.syncState;
+  toast(st.status==='ok'?'✅ Sincronizado':st.status==='offline'?'📴 Sin conexión':'❌ '+(st.error||'Error'),st.status==='ok'?'ok':'err');
+  openAjustes();
 }
 
-// ── EXPORT CSV ─────────────────────────────────────────────────
-async function exportarCSV(){
-  DB_API.STORES.forEach(s=>DB_API.exportCSV(s,DB[s]||[]));
-  toast('📤 CSVs exportados');
+async function cerrarSesion(){
+  if(!confirm('¿Cerrar sesión? Los datos se borran de este dispositivo pero quedan guardados en tu cuenta.'))return;
+  closeSheet();
+  await DB_API.signOut();
+  DB={ ingresos:[], gastos:[], ahorros:[], inversiones:[], creditos:[], pagos_programados:[] };
+  showLogin();
 }
 
-// ── HELPERS ────────────────────────────────────────────────────
+async function activarNotificaciones(){
+  const r=await Notification.requestPermission();
+  if(r==='granted'){localStorage.removeItem('notif-dia');notificarPendientes(true);toast('🔔 Notificaciones activadas');}
+  else toast('No se dio permiso de notificaciones','err');
+  openAjustes();
+}
+
+// Una notificación al día (al abrir la app) con lo vencido y lo que vence hoy o mañana
+async function notificarPendientes(forzar=false){
+  if(!started||!('Notification' in window)||Notification.permission!=='granted')return;
+  const hoy=hoyLocal();
+  if(!forzar&&localStorage.getItem('notif-dia')===hoy)return;
+  const urg=getAlerts(1);
+  if(!urg.length)return;
+  localStorage.setItem('notif-dia',hoy);
+  const body=urg.slice(0,4).map(a=>`${a.title} (${a.sub.split(' · ')[0].toLowerCase()})`).join('\n')+(urg.length>4?`\n+${urg.length-4} más`:'');
+  const opts={body,icon:'icon-192.png',badge:'icon-192.png',tag:'pagos-'+hoy};
+  try{
+    const reg=await navigator.serviceWorker?.getRegistration();
+    if(reg)reg.showNotification(`💰 ${urg.length} pago${urg.length>1?'s':''} pendiente${urg.length>1?'s':''}`,opts);
+    else new Notification('💰 Pagos pendientes',opts);
+  }catch(e){}
+}
+
+function icsEsc(s){return String(s||'').replace(/[\\;,]/g,m=>'\\'+m).replace(/\n/g,'\\n');}
+function icsFecha(d){return d.replace(/-/g,'');}
+function rruleDe(recurrencia,dia){
+  if(RECURRENCIA_DIAS[recurrencia])return recurrencia==='Semanal'?'FREQ=WEEKLY':'FREQ=DAILY;INTERVAL=15';
+  const k=RECURRENCIA_MESES[recurrencia]||1;
+  // Días 29-31: BYSETPOS=-1 toma el último día válido (30 abr, 28 feb) en vez de saltarse el mes
+  const byday=dia>28?`;BYMONTHDAY=${Array.from({length:dia-27},(_,i)=>28+i).join(',')};BYSETPOS=-1`:'';
+  return `FREQ=MONTHLY;INTERVAL=${k}${byday}`;
+}
+function exportarCalendario(){
+  const ev=[], stamp=new Date().toISOString().replace(/[-:]/g,'').slice(0,15)+'Z';
+  const alarma=['BEGIN:VALARM','ACTION:DISPLAY','DESCRIPTION:Pago mañana','TRIGGER:-PT15H','END:VALARM',
+                'BEGIN:VALARM','ACTION:DISPLAY','DESCRIPTION:Pago hoy','TRIGGER:PT9H','END:VALARM'];
+  const evento=(uid,fecha,titulo,desc,rrule)=>{
+    ev.push('BEGIN:VEVENT',`UID:${uid}@misfinanzas`,`DTSTAMP:${stamp}`,`DTSTART;VALUE=DATE:${icsFecha(fecha)}`,
+      `DTEND;VALUE=DATE:${icsFecha(addDays(fecha,1))}`,`SUMMARY:${icsEsc(titulo)}`,`DESCRIPTION:${icsEsc(desc)}`,
+      ...(rrule?[`RRULE:${rrule}`]:[]),'TRANSP:TRANSPARENT',...alarma,'END:VEVENT');
+  };
+  DB.pagos_programados.filter(p=>p.pagado!=='Si'&&p.fecha_pago).forEach(p=>{
+    let rrule=null;
+    if(p.recurrencia&&p.recurrencia!=='Única vez'){
+      rrule=rruleDe(p.recurrencia,parseInt(p.dia_ancla)||diaDe(p.fecha_pago));
+      if(p.duracion==='Hasta una fecha'&&p.fecha_fin)rrule+=`;UNTIL=${icsFecha(p.fecha_fin)}`;
+      else if(p.duracion==='Un número de pagos'&&parseInt(p.veces_total))rrule+=`;COUNT=${Math.max(1,parseInt(p.veces_total)-(parseInt(p.veces_pagadas)||0))}`;
+    }
+    evento(p.id,p.fecha_pago,`Pagar: ${p.descripcion||'pago'} (${fmt(p.monto)})`,`MisFinanzas · ${p.categoria||''}`,rrule);
+  });
+  DB.creditos.forEach(c=>{
+    const ci=creditInfo(c);
+    if(ci.saldo<=0||!c.fecha_proximo_pago)return;
+    const rrule=ci.restantes>1?rruleDe('Mensual',ci.dia)+`;COUNT=${ci.restantes}`:null;
+    evento(c.id,c.fecha_proximo_pago,`${ci.meDeben?'Cobrar':'Cuota'}: ${c.nombre||c.entidad} (${fmt(ci.cuota?ci.cuota+ci.seguro:ci.saldo)})`,
+      `${c.entidad||''} · saldo ${fmt(ci.saldo)}`,rrule);
+  });
+  if(!ev.length){toast('No hay pagos pendientes para agregar','err');return;}
+  const ics=['BEGIN:VCALENDAR','VERSION:2.0','PRODID:-//MisFinanzas//ES','CALSCALE:GREGORIAN','METHOD:PUBLISH',...ev,'END:VCALENDAR'].join('\r\n');
+  DB_API.download(`misfinanzas-pagos-${hoyLocal()}.ics`,ics,'text/calendar');
+  toast('📅 Abre el archivo para agregarlo a tu calendario');
+}
+
+function exportarBackup(){
+  const obj={app:'MisFinanzas',version:2,fecha:new Date().toISOString(),datos:DB};
+  DB_API.download(`misfinanzas-copia-${hoyLocal()}.json`,JSON.stringify(obj,null,1),'application/json');
+}
+
+async function importarBackup(e){
+  const file=e.target.files[0]; if(!file)return;
+  try{
+    const obj=JSON.parse(await file.text());
+    if(!confirm('¿Restaurar esta copia? Se agregan los registros que falten y se actualizan los más antiguos; no se borra nada.'))return;
+    const n=await DB_API.importBackup(obj);
+    DB=await DB_API.loadAllData();
+    closeSheet();toast(`✅ ${n} registros restaurados`);render(currentView);
+  }catch(err){toast('❌ '+(err.message||'Archivo inválido'),'err');}
+}
+
+function exportarCSV(){
+  // Un solo archivo con una columna "seccion" (los navegadores bloquean varias descargas seguidas)
+  const rows=DB_API.STORES.flatMap(s=>(DB[s]||[]).map(r=>({seccion:s,...r})));
+  if(!rows.length){toast('No hay datos para exportar','err');return;}
+  DB_API.download(`misfinanzas-${hoyLocal()}.csv`,'\ufeff'+DB_API.toCSV(rows),'text/csv');
+  toast('📤 CSV exportado');
+}
+
+// ── AYUDAS ─────────────────────────────────────────────────────
 function emptyState(emoji,title,text,btnLabel,onclick){
   return`<div class="empty">
     <div class="empty-emoji">${emoji}</div>

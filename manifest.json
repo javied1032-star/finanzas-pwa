@@ -1,14 +1,18 @@
 {
   "name": "MisFinanzas",
   "short_name": "Finanzas",
-  "description": "App de finanzas personales",
-  "start_url": "/index.html",
+  "description": "Finanzas personales: gastos, pagos fijos, créditos y recordatorios",
+  "id": "./",
+  "start_url": "./",
+  "scope": "./",
   "display": "standalone",
   "background_color": "#F5F5F7",
   "theme_color": "#007AFF",
   "orientation": "portrait",
+  "lang": "es-CO",
   "icons": [
-    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
-    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512-maskable.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
   ]
 }

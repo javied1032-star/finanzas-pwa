@@ -4,26 +4,30 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="MisFinanzas">
   <meta name="theme-color" content="#007AFF">
   <title>MisFinanzas</title>
   <link rel="manifest" href="manifest.json">
+  <link rel="icon" href="icon-192.png" type="image/png">
   <link rel="apple-touch-icon" href="icon-192.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
-  <script src="https://unpkg.com/lucide@0.378.0/dist/umd/lucide.min.js"></script>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <div id="app">
-    <!-- Top bar -->
+    <!-- Barra superior -->
     <header class="topbar">
       <div class="topbar-brand">💰 MisFinanzas</div>
-      <button class="topbar-add" onclick="openTypePicker()"><i data-lucide="plus"></i></button>
+      <div class="topbar-right">
+        <button class="topbar-icon" onclick="openAjustes()" title="Ajustes"><span id="sync-dot" class="sync-dot local"></span><i data-lucide="settings"></i></button>
+        <button class="topbar-add" onclick="openTypePicker()" title="Registrar"><i data-lucide="plus"></i></button>
+      </div>
     </header>
 
-    <!-- Views -->
+    <!-- Vistas -->
     <main class="main">
       <div id="view-dashboard"   class="view active"></div>
       <div id="view-movimientos" class="view"></div>
@@ -32,7 +36,7 @@
       <div id="view-patrimonio"  class="view"></div>
     </main>
 
-    <!-- Bottom nav -->
+    <!-- Navegación inferior -->
     <nav class="bottom-nav">
       <a class="bn-item active" data-view="dashboard">
         <i data-lucide="layout-dashboard"></i><span>Inicio</span>
@@ -52,7 +56,10 @@
     </nav>
   </div>
 
-  <!-- Sheet overlay -->
+  <!-- Pantalla de inicio de sesión -->
+  <div id="login" class="login hidden"></div>
+
+  <!-- Hoja inferior -->
   <div id="overlay" class="overlay hidden" onclick="overlayClick(event)">
     <div id="sheet" class="sheet">
       <div class="sheet-handle"></div>
@@ -62,11 +69,15 @@
 
   <div id="toasts"></div>
 
+  <script src="vendor/chart.umd.js"></script>
+  <script src="vendor/lucide.min.js"></script>
+  <script src="vendor/supabase.js"></script>
+  <script src="config.js"></script>
   <script src="db.js"></script>
   <script src="app.js"></script>
   <script>
     if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('./sw.js');
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
     }
   </script>
 </body>
