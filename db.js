@@ -178,14 +178,6 @@ async function signIn(email, password) {
   return data.user;
 }
 
-async function signUp(email, password) {
-  const { data, error } = await sb.auth.signUp({ email, password,
-    options: { emailRedirectTo: location.origin + location.pathname } });
-  if (error) throw error;
-  if (data.session) await prepararUsuario(data.user);
-  return data;
-}
-
 // Si en este dispositivo había datos de otra cuenta, se borran antes de bajar los nuevos.
 async function prepararUsuario(user) {
   const anterior = await metaGet('userId');
@@ -245,7 +237,7 @@ async function importBackup(obj) {
 
 window.DB_API = {
   STORES, uuid, loadAllData, put, remove, sync, scheduleSync, importBackup, toCSV, download,
-  pendientes, signIn, signUp, signOut, currentUser,
+  pendientes, signIn, signOut, currentUser,
   get enabled() { return !!sb; },
   get client() { return sb; },
   get syncState() { return syncState; },

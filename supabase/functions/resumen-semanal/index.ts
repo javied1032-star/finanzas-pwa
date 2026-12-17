@@ -92,6 +92,8 @@ Deno.serve(async (req) => {
     const sb = createClient(Deno.env.get('SUPABASE_URL')!, anon, { global: { headers: { Authorization: auth } } });
     const { data: u, error: ue } = await sb.auth.getUser(auth.replace(/^Bearer\s+/i, ''));
     if (ue || !u?.user) return json({ error: 'Sesión no válida' }, 401);
+    const { data: ok, error: pe } = await sb.rpc('es_permitido');
+    if (pe || ok !== true) return json({ error: 'Este correo no está autorizado.' }, 403);
 
     const body = await req.json().catch(() => ({}));
     const hasta = /^\d{4}-\d{2}-\d{2}$/.test(body?.hasta) ? body.hasta : new Date(Date.now() - 5 * 3600e3).toISOString().slice(0, 10);

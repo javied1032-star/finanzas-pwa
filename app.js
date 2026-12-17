@@ -15,15 +15,24 @@ window.addEventListener('DOMContentLoaded', async () => {
   lucide.createIcons();
   if (DB_API.enabled) {
     DB_API.onSync(renderSyncBadge);
-    DB_API.client.auth.onAuthStateChange((ev) => { if (ev === 'SIGNED_OUT') showLogin(); });
+    DB_API.client.auth.onAuthStateChange((ev) => {
+      if (ev === 'SIGNED_OUT') showLogin();
+      if (ev === 'PASSWORD_RECOVERY') setTimeout(() => showCambioClave('recuperar'), 0);
+    });
     const user = await DB_API.currentUser();
     if (!user) { showLogin(); return; }
+    if (/type=recovery/.test(location.hash)) return;  // lo maneja PASSWORD_RECOVERY
+    if (debeCambiarClave(user)) { showCambioClave('temporal'); return; }
+    if (inactivoDemasiado()) { await showBloqueo(); return; }
   }
   await start();
 });
 
 async function start() {
   hideLogin();
+  bloqueado = false;
+  marcarActividad();
+  iniciarVigilanciaInactividad();
   DB = await DB_API.loadAllData();
   render(currentView);
   renderSyncBadge();
@@ -71,7 +80,56 @@ function navigate(view) {
   render(view);
 }
 
-// ── INICIO DE SESIÓN ───────────────────────────────────────────
+// ── INICIO DE SESIÓN Y SEGURIDAD ───────────────────────────────
+// Solo pueden entrar los correos autorizados (lista "permitidos" en Supabase): no hay registro público.
+const MAX_INTENTOS = 5;          // intentos fallidos antes de bloquear
+const BLOQUEO_MIN = 15;          // primer bloqueo; se duplica en cada bloqueo seguido (máx. 24 h)
+const INACTIVIDAD_MIN = 15;      // minutos sin uso antes de pedir la contraseña otra vez
+const REGLA_CLAVE = 'Mínimo 10 caracteres, con mayúscula, minúscula y número.';
+let bloqueado = false;
+
+function leerFallos() {
+  try { return JSON.parse(localStorage.getItem('login-fallos')) || { n:0, veces:0, hasta:0 }; }
+  catch (e) { return { n:0, veces:0, hasta:0 }; }
+}
+function guardarFallos(f) { localStorage.setItem('login-fallos', JSON.stringify(f)); }
+function limpiarFallos() { localStorage.removeItem('login-fallos'); }
+function minutosBloqueo() {
+  const f = leerFallos();
+  return f.hasta > Date.now() ? Math.ceil((f.hasta - Date.now()) / 60000) : 0;
+}
+// Suma un fallo. Devuelve el mensaje para mostrar.
+function registrarFallo() {
+  const f = leerFallos();
+  f.n = (f.n || 0) + 1;
+  if (f.n >= MAX_INTENTOS) {
+    f.veces = (f.veces || 0) + 1;
+    const min = Math.min(BLOQUEO_MIN * 2 ** (f.veces - 1), 24 * 60);
+    f.hasta = Date.now() + min * 60000;
+    f.n = 0;
+    guardarFallos(f);
+    return { bloqueo: true, msg: `🔒 Demasiados intentos fallidos. Espera ${min} minutos para volver a intentar.` };
+  }
+  guardarFallos(f);
+  const quedan = MAX_INTENTOS - f.n;
+  return { bloqueo: false, msg: `Correo o contraseña incorrectos. Te ${quedan === 1 ? 'queda 1 intento' : 'quedan ' + quedan + ' intentos'}.` };
+}
+function claveValida(p) {
+  return p.length >= 10 && /[a-z]/.test(p) && /[A-Z]/.test(p) && /\d/.test(p);
+}
+function debeCambiarClave(user) {
+  return !!(DB_API.enabled && user && user.user_metadata?.clave_cambiada !== true);
+}
+function mensajeAuth(err) {
+  const m = err?.message || String(err), code = err?.code || '';
+  if (err?.status === 429 || /rate limit|too many/i.test(m)) return 'Demasiados intentos desde esta conexión. Espera unos minutos.';
+  if (/not confirmed/i.test(m)) return 'Falta confirmar el correo: abre el enlace que te llegó.';
+  if (code === 'weak_password' || /weak|should be at least|characters/i.test(m)) return 'La clave es débil. ' + REGLA_CLAVE;
+  if (code === 'same_password' || /different from the old/i.test(m)) return 'La nueva clave debe ser distinta de la anterior.';
+  if (/fetch|network/i.test(m)) return 'Sin conexión. Revisa tu internet.';
+  return 'Error: ' + m;
+}
+
 function showLogin(msg = '') {
   const el = document.getElementById('login');
   el.classList.remove('hidden');
@@ -79,46 +137,184 @@ function showLogin(msg = '') {
     <div class="login-card">
       <div class="login-logo">💰</div>
       <div class="login-title">MisFinanzas</div>
-      <div class="login-sub">Entra para ver tus datos en todos tus dispositivos</div>
+      <div class="login-sub">Acceso solo para usuarios autorizados</div>
       <form id="login-form" onsubmit="doLogin(event)">
         <div class="form-group"><label class="form-label">Correo</label>
-          <input type="email" name="email" class="form-control" autocomplete="email" required></div>
+          <input type="email" name="email" class="form-control" autocomplete="username" required></div>
         <div class="form-group"><label class="form-label">Contraseña</label>
-          <input type="password" name="password" class="form-control" autocomplete="current-password" minlength="6" required></div>
+          <input type="password" name="password" class="form-control" autocomplete="current-password" required></div>
         <div id="login-msg" class="login-msg">${esc(msg)}</div>
-        <button type="submit" class="btn btn-blue btn-full" data-mode="in">Entrar</button>
-        <button type="submit" class="btn btn-gray btn-full" data-mode="up" style="margin-top:8px">Crear cuenta</button>
+        <button type="submit" class="btn btn-blue btn-full">Entrar</button>
+        <button type="button" class="btn btn-gray btn-full" style="margin-top:8px" onclick="olvideClave()">Olvidé mi contraseña</button>
       </form>
     </div>`;
-  document.querySelectorAll('#login-form button').forEach(b => b.addEventListener('click', () => { document.getElementById('login-form').dataset.mode = b.dataset.mode; }));
+  const min = minutosBloqueo();
+  if (min && !msg) document.getElementById('login-msg').textContent = `🔒 Bloqueado por intentos fallidos. Espera ${min} min.`;
 }
 function hideLogin() { document.getElementById('login').classList.add('hidden'); }
 
 async function doLogin(e) {
   e.preventDefault();
-  const f = e.target, mode = f.dataset.mode || 'in';
-  const email = f.email.value.trim(), password = f.password.value;
+  const f = e.target;
+  const email = f.email.value.trim().toLowerCase(), password = f.password.value;
   const msg = document.getElementById('login-msg');
+  const min = minutosBloqueo();
+  if (min) { msg.textContent = `🔒 Bloqueado por intentos fallidos. Espera ${min} min.`; return; }
   f.querySelectorAll('button').forEach(b => b.disabled = true);
-  msg.textContent = mode === 'in' ? 'Entrando…' : 'Creando cuenta…';
+  msg.textContent = 'Entrando…';
   try {
-    if (mode === 'in') {
-      await DB_API.signIn(email, password);
-      await start();
-    } else {
-      const r = await DB_API.signUp(email, password);
-      if (r.session) await start();
-      else msg.textContent = '✅ Cuenta creada. Revisa tu correo y abre el enlace de confirmación; luego vuelve y pulsa Entrar.';
-    }
+    const user = await DB_API.signIn(email, password);
+    limpiarFallos();
+    if (debeCambiarClave(user)) showCambioClave('temporal');
+    else await start();
   } catch (err) {
-    const m = err.message || String(err);
-    msg.textContent = /Invalid login/i.test(m) ? 'Correo o contraseña incorrectos.'
-      : /not confirmed/i.test(m) ? 'Falta confirmar el correo: abre el enlace que te llegó.'
-      : /already registered/i.test(m) ? 'Ese correo ya tiene cuenta: pulsa Entrar.'
-      : 'Error: ' + m;
+    const m = err?.message || '';
+    msg.textContent = /Invalid login/i.test(m) ? registrarFallo().msg : mensajeAuth(err);
+    f.password.value = '';
   } finally {
     f.querySelectorAll('button').forEach(b => b.disabled = false);
   }
+}
+
+async function olvideClave() {
+  const f = document.getElementById('login-form');
+  const email = f.email.value.trim().toLowerCase();
+  const msg = document.getElementById('login-msg');
+  if (!email) { msg.textContent = 'Escribe tu correo y vuelve a pulsar "Olvidé mi contraseña".'; return; }
+  msg.textContent = 'Enviando…';
+  const { error } = await DB_API.client.auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname });
+  // Mismo mensaje exista o no el correo, para no revelar quién tiene cuenta
+  msg.textContent = error && (error.status === 429 || /rate limit/i.test(error.message))
+    ? 'Ya se enviaron varios correos. Espera una hora e intenta de nuevo.'
+    : 'Si ese correo está autorizado, te llegará un enlace para crear una clave nueva.';
+}
+
+// Cambio de clave: obligatorio con clave temporal o al recuperar; voluntario desde Ajustes.
+function showCambioClave(motivo = 'temporal') {
+  closeSheet?.();
+  const el = document.getElementById('login');
+  el.classList.remove('hidden');
+  const sub = { temporal:'Entraste con una clave temporal. Crea tu propia clave para continuar.',
+                recuperar:'Crea una clave nueva para tu cuenta.',
+                voluntario:'Elige una clave nueva.' }[motivo];
+  el.innerHTML = `
+    <div class="login-card">
+      <div class="login-logo">🔑</div>
+      <div class="login-title">Nueva contraseña</div>
+      <div class="login-sub">${esc(sub)}</div>
+      <form id="clave-form" onsubmit="guardarClave(event)" data-motivo="${esc(motivo)}">
+        <div class="form-group"><label class="form-label">Nueva contraseña</label>
+          <input type="password" name="p1" class="form-control" autocomplete="new-password" minlength="10" required></div>
+        <div class="form-group"><label class="form-label">Repite la contraseña</label>
+          <input type="password" name="p2" class="form-control" autocomplete="new-password" minlength="10" required></div>
+        <div class="amort-footer">${REGLA_CLAVE}</div>
+        <div id="clave-msg" class="login-msg"></div>
+        <button type="submit" class="btn btn-blue btn-full">Guardar contraseña</button>
+        ${motivo === 'voluntario'
+          ? '<button type="button" class="btn btn-gray btn-full" style="margin-top:8px" onclick="hideLogin()">Cancelar</button>'
+          : '<button type="button" class="btn btn-gray btn-full" style="margin-top:8px" onclick="salirSinGuardar()">Salir</button>'}
+      </form>
+    </div>`;
+}
+
+async function guardarClave(e) {
+  e.preventDefault();
+  const f = e.target, msg = document.getElementById('clave-msg');
+  const p1 = f.p1.value, p2 = f.p2.value;
+  if (p1 !== p2) { msg.textContent = 'Las dos contraseñas no coinciden.'; return; }
+  if (!claveValida(p1)) { msg.textContent = REGLA_CLAVE; return; }
+  f.querySelectorAll('button').forEach(b => b.disabled = true);
+  msg.textContent = 'Guardando…';
+  const { error } = await DB_API.client.auth.updateUser({ password: p1, data: { clave_cambiada: true } });
+  f.querySelectorAll('button').forEach(b => b.disabled = false);
+  if (error) {
+    if (error.code === 'reauthentication_needed' || /reauthenticat/i.test(error.message)) {
+      await DB_API.signOut(); showLogin('Por seguridad vuelve a entrar y luego cambia la clave.'); return;
+    }
+    msg.textContent = mensajeAuth(error); return;
+  }
+  if (location.hash) history.replaceState(null, '', location.pathname + location.search);
+  toast('✅ Contraseña guardada');
+  if (f.dataset.motivo === 'voluntario') hideLogin(); else await start();
+}
+
+async function salirSinGuardar() {
+  await DB_API.signOut();
+  showLogin();
+}
+
+// ── Bloqueo por inactividad ────────────────────────────────────
+function marcarActividad() { localStorage.setItem('ultima-actividad', String(Date.now())); }
+function inactivoDemasiado() {
+  const t = parseInt(localStorage.getItem('ultima-actividad') || '0', 10);
+  return !!t && Date.now() - t > INACTIVIDAD_MIN * 60000;
+}
+let _vigilando = false;
+function iniciarVigilanciaInactividad() {
+  if (_vigilando || !DB_API.enabled) return;
+  _vigilando = true;
+  let ultimo = 0;
+  const marcar = () => { if (!bloqueado && Date.now() - ultimo > 15000) { ultimo = Date.now(); marcarActividad(); } };
+  ['pointerdown', 'keydown', 'touchstart', 'scroll'].forEach(ev => document.addEventListener(ev, marcar, { passive: true, capture: true }));
+  const revisar = () => { if (!bloqueado && inactivoDemasiado()) showBloqueo(); };
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') revisar(); });
+  setInterval(revisar, 30000);
+}
+
+async function showBloqueo() {
+  const user = await DB_API.currentUser();
+  if (!user) { showLogin(); return; }
+  bloqueado = true;
+  closeSheet?.();
+  const el = document.getElementById('login');
+  el.classList.remove('hidden');
+  el.innerHTML = `
+    <div class="login-card">
+      <div class="login-logo">🔒</div>
+      <div class="login-title">App bloqueada</div>
+      <div class="login-sub">Pasaron más de ${INACTIVIDAD_MIN} minutos sin uso. Escribe tu contraseña para seguir.</div>
+      <form id="bloqueo-form" onsubmit="desbloquear(event)">
+        <input type="email" name="email" value="${esc(user.email)}" autocomplete="username" hidden>
+        <div class="form-group"><label class="form-label">${esc(user.email)}</label>
+          <input type="password" name="password" class="form-control" autocomplete="current-password" required></div>
+        <div id="bloqueo-msg" class="login-msg"></div>
+        <button type="submit" class="btn btn-blue btn-full">Desbloquear</button>
+        <button type="button" class="btn btn-gray btn-full" style="margin-top:8px" onclick="cerrarSesionBloqueo()">Cerrar sesión</button>
+      </form>
+    </div>`;
+}
+
+async function desbloquear(e) {
+  e.preventDefault();
+  const f = e.target, msg = document.getElementById('bloqueo-msg');
+  f.querySelectorAll('button').forEach(b => b.disabled = true);
+  msg.textContent = 'Verificando…';
+  try {
+    await DB_API.signIn(f.email.value, f.password.value);
+    limpiarFallos();
+    bloqueado = false;
+    if (started) { hideLogin(); marcarActividad(); } else await start();
+  } catch (err) {
+    if (/Invalid login/i.test(err?.message || '')) {
+      const r = registrarFallo();
+      if (r.bloqueo) {  // demasiados fallos con la app abierta: se cierra la sesión y se borran los datos del equipo
+        await DB_API.signOut().catch(() => {});
+        localStorage.removeItem('resumen-ia');
+        showLogin(r.msg + ' La sesión se cerró en este dispositivo.');
+        return;
+      }
+      msg.textContent = r.msg;
+    } else msg.textContent = mensajeAuth(err);
+    f.password.value = '';
+  } finally {
+    f.querySelectorAll('button').forEach(b => b.disabled = false);
+  }
+}
+
+async function cerrarSesionBloqueo() {
+  await DB_API.signOut().catch(() => {});
+  localStorage.removeItem('resumen-ia');
+  showLogin();
 }
 
 function renderSyncBadge() {
@@ -1388,7 +1584,9 @@ async function openAjustes(){
           ${pend?`<div class="settings-row"><span>Cambios por subir</span><strong>${pend}</strong></div>`:''}
           ${st.error?`<div class="amort-footer" style="color:var(--red)">${esc(st.error)}</div>`:''}
           <button class="btn btn-gray btn-full" onclick="syncManual()"><i data-lucide="refresh-cw"></i> Sincronizar ahora</button>
-          <button class="btn btn-gray btn-full" onclick="cerrarSesion()"><i data-lucide="log-out"></i> Cerrar sesión</button>`
+          <button class="btn btn-gray btn-full" onclick="showCambioClave('voluntario')"><i data-lucide="key-round"></i> Cambiar contraseña</button>
+          <button class="btn btn-gray btn-full" onclick="cerrarSesion()"><i data-lucide="log-out"></i> Cerrar sesión</button>
+          <div class="amort-footer">Por seguridad la app pide tu contraseña después de ${INACTIVIDAD_MIN} minutos sin uso, y se bloquea tras ${MAX_INTENTOS} intentos fallidos.</div>`
         :`<div class="amort-footer">Modo local: los datos están solo en este dispositivo. Haz copias de seguridad seguido.</div>`}
       </div>
       <div class="settings-group">

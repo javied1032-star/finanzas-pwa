@@ -8,6 +8,8 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="MisFinanzas">
   <meta name="theme-color" content="#007AFF">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https://zkffggqgitgsldxllavc.supabase.co wss://zkffggqgitgsldxllavc.supabase.co; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
+  <meta name="referrer" content="no-referrer">
   <title>MisFinanzas</title>
   <link rel="manifest" href="manifest.json">
   <link rel="icon" href="icon-192.png" type="image/png">
@@ -72,9 +74,9 @@
   <script src="vendor/chart.umd.js"></script>
   <script src="vendor/lucide.min.js"></script>
   <script src="vendor/supabase.js"></script>
-  <script src="config.js?v=4"></script>
-  <script src="db.js?v=2.2"></script>
-  <script src="app.js?v=2.2"></script>
+  <script src="config.js?v=5"></script>
+  <script src="db.js?v=2.3"></script>
+  <script src="app.js?v=2.3"></script>
   <script>
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('./sw.js').catch(() => {});
