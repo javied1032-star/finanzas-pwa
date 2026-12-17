@@ -1,5 +1,5 @@
 // Cambia VERSION en cada publicación para que los teléfonos reciban la nueva versión.
-const VERSION = 'misfinanzas-v2.0.1';
+const VERSION = 'misfinanzas-v2.0.2';
 const ASSETS = [
   './', './index.html', './styles.css', './app.js', './db.js', './config.js', './manifest.json',
   './icon-192.png', './icon-512.png', './icon-512-maskable.png',
@@ -25,7 +25,8 @@ self.addEventListener('fetch', e => {
   const url = new URL(req.url);
   if (url.origin === location.origin) {
     e.respondWith(
-      fetch(req).then(res => {
+      // cache:'no-cache' pregunta al servidor si hay versión nueva (GitHub Pages guarda 10 min en caché)
+      fetch(req, { cache: 'no-cache' }).then(res => {
         if (res.ok) { const copy = res.clone(); caches.open(VERSION).then(c => c.put(req, copy)); }
         return res;
       }).catch(() => caches.match(req, { ignoreSearch: true }).then(r => r || caches.match('./index.html')))
