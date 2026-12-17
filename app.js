@@ -132,7 +132,8 @@ function renderSyncBadge() {
 
 // ── FECHAS Y FORMATO ───────────────────────────────────────────
 function fmt(n) {
-  return '$' + new Intl.NumberFormat('es-CO', { maximumFractionDigits:0 }).format(parseFloat(n)||0);
+  const v=Math.round(parseFloat(n)||0);
+  return (v<0?'-$':'$') + new Intl.NumberFormat('es-CO', { maximumFractionDigits:0 }).format(Math.abs(v));
 }
 function fmtDate(d) {
   if (!d) return '—';
@@ -223,7 +224,10 @@ function planPagos(saldo, r, cuota, desde, dia) {
   if (cuota<=s*r+0.005 && s>0) return { filas, infinito:true, interes:Infinity };
   let interes=0;
   while (s>0.5 && filas.length<1200) {
-    const im=s*r, cap=Math.min(s, cuota-im);
+    const im=s*r;
+    let cap=Math.min(s, cuota-im);
+    // Residuos de redondeo de pocos pesos se suman a esta cuota en vez de crear una cuota extra
+    if (s-cap<Math.max(1,cuota*0.01)) cap=s;
     s-=cap; interes+=im;
     filas.push({ n:filas.length+1, fecha, cuota:im+cap, interes:im, capital:cap, saldo:Math.max(0,s) });
     fecha=fecha?addMonths(fecha,1,dia):null;
@@ -273,6 +277,7 @@ function renderDashboard() {
     .filter(r=>r.fecha).sort((a,b)=>b.fecha.localeCompare(a.fecha)).slice(0,6);
   const hasData=DB.ingresos.length||DB.gastos.length;
   const deuda=DB.creditos.filter(c=>c.direccion!=='Me deben').reduce((a,c)=>a+creditInfo(c).saldo,0);
+  const cx=resumenCaja();
 
   el.innerHTML=`
     <div class="page-header">
@@ -294,6 +299,14 @@ function renderDashboard() {
         </div>
       </div>
     </div>
+    <div class="cash-card">
+      <div class="cash-col"><div class="cash-l">Disponible hoy</div><div class="cash-v ${cx.disponible>=0?'pos':'neg'}">${fmt(cx.disponible)}</div></div>
+      <div class="cash-op">−</div>
+      <div class="cash-col"><div class="cash-l">Por pagar este mes</div><div class="cash-v neg">${fmt(cx.porPagar)}</div></div>
+      <div class="cash-op">=</div>
+      <div class="cash-col"><div class="cash-l">Te quedaría</div><div class="cash-v ${cx.quedaria>=0?'pos':'neg'}">${fmt(cx.quedaria)}</div></div>
+      <div class="cash-foot">Disponible = todos tus ingresos menos todos tus gastos registrados hasta hoy${cx.porCobrar?` · te deben ${fmt(cx.porCobrar)} este mes`:''}</div>
+    </div>
     <div class="stats-row">
       <div class="stat-card"><div class="stat-icon green">🏦</div><div class="stat-label">Ahorros</div><div class="stat-value green">${fmt(sum(DB.ahorros,'monto'))}</div></div>
       <div class="stat-card"><div class="stat-icon blue">📈</div><div class="stat-label">Inversión</div><div class="stat-value blue">${fmt(sum(DB.inversiones,'monto_actual'))}</div></div>
@@ -311,6 +324,32 @@ function renderDashboard() {
       :emptyState('📋','Sin movimientos aún','Registra tu primer ingreso o gasto.','Registrar','openTypePicker()')}
   `;
   if(hasData) setTimeout(()=>{drawBars();drawDonut();},50);
+}
+
+// Caja: lo que tienes hoy y lo que falta pagar hasta fin de mes (pagos fijos y cuotas aún no pagados)
+function resumenCaja(){
+  const hoy=hoyLocal(), finMes=isoLocal(new Date(new Date().getFullYear(),new Date().getMonth()+1,0));
+  const disponible=sum(DB.ingresos.filter(r=>r.fecha&&r.fecha<=hoy),'monto')-sum(DB.gastos.filter(r=>r.fecha&&r.fecha<=hoy),'monto');
+  let porPagar=0, porCobrar=0;
+  DB.pagos_programados.forEach(p=>{
+    if(p.pagado==='Si'||!p.fecha_pago)return;
+    let f=p.fecha_pago, veces=parseInt(p.veces_pagadas)||0, guard=0;
+    // cuenta también las repeticiones que caen dentro del mes (p. ej. mercado quincenal)
+    while(f&&f<=finMes&&guard++<40){
+      if(p.duracion==='Hasta una fecha'&&p.fecha_fin&&f>p.fecha_fin)break;
+      if(p.duracion==='Un número de pagos'&&parseInt(p.veces_total)&&veces>=parseInt(p.veces_total))break;
+      porPagar+=parseFloat(p.monto)||0; veces++;
+      if(p.recurrencia==='Única vez'||!p.recurrencia)break;
+      f=siguienteFecha(f,p.recurrencia,p.dia_ancla||diaDe(p.fecha_pago));
+    }
+  });
+  DB.creditos.forEach(c=>{
+    const ci=creditInfo(c);
+    if(ci.saldo<=0||!c.fecha_proximo_pago||c.fecha_proximo_pago>finMes)return;
+    const v=ci.conPlan?Math.min(ci.cuota,ci.saldo+ci.interesSig)+ci.seguro:ci.saldo;
+    if(ci.meDeben)porCobrar+=v; else porPagar+=v;
+  });
+  return {disponible,porPagar,porCobrar,quedaria:disponible-porPagar};
 }
 
 function changeMonth(d){
@@ -574,6 +613,7 @@ function renderCreditoForm(row){
           <input type="text" inputmode="decimal" id="cr-saldo" class="form-control" value="${v('saldo_pendiente')}" placeholder="auto"></div>
         <div id="calc-result" class="calc-result hidden"></div>
       </div>
+      ${row?'':`<label class="check-row"><input type="checkbox" id="cr-mov"> <span id="cr-mov-txt">Registrar el dinero recibido como ingreso (si te lo consignaron)</span></label>`}
       <div class="form-actions">
         <button type="button" class="btn btn-gray" onclick="closeSheet()">Cancelar</button>
         <button type="submit" class="btn btn-blue">${row?'Guardar':'Guardar crédito'}</button>
@@ -603,6 +643,7 @@ function recalcCredito(){
   if(!g('cr-tipo'))return;
   const x=leerCreditoForm();
   g('lbl-entidad').textContent=x.tipo==='banco'?'Banco':'Persona';
+  if(g('cr-mov-txt'))g('cr-mov-txt').textContent=x.tipo==='me'?'Registrar el dinero que prestaste como gasto':'Registrar el dinero recibido como ingreso (si te lo consignaron)';
   g('sh-form').entidad.placeholder=x.tipo==='banco'?'Bancolombia':'Nombre';
   // Próximo pago automático hasta que el usuario lo cambie a mano
   if(x.inicio&&!g('cr-prox').dataset.touched&&x.cuotas>0) g('cr-prox').value=addMonths(x.inicio,x.pagadas+1);
@@ -649,9 +690,25 @@ async function saveFormCredito(e){
   const old=editId?DB.creditos.find(c=>c.id===editId):null;
   if(old&&old.fecha_proximo_pago!==data.fecha_proximo_pago)data.olvidado=null;
   if(editId){await dbUpdate('creditos',editId,data);toast('✅ Crédito actualizado');}
-  else{await dbPut('creditos',{...data,historial:[]});toast('✅ Crédito registrado');}
+  else{
+    const id=DB_API.uuid();
+    await DB_API.put('creditos',{...data,id,historial:[]});
+    if(document.getElementById('cr-mov')?.checked&&x.monto>0){
+      const meDeben=data.direccion==='Me deben';
+      await DB_API.put(meDeben?'gastos':'ingresos',{fecha:data.fecha_inicio||hoyLocal(),
+        descripcion:`${meDeben?'Préstamo a':'Desembolso:'} ${data.entidad||data.nombre}`,monto:x.monto,categoria:'Préstamo',
+        ...(meDeben?{forma_pago:'Transferencia'}:{fuente:data.entidad})});
+    }
+    DB=await DB_API.loadAllData();
+    toast('✅ Crédito registrado');
+  }
   closeSheet();render(currentView);
 }
+
+// Estado anterior de un crédito o pago fijo, para poder deshacer el último pago si se borra su gasto
+const SNAP_CREDITO=['saldo_pendiente','cuotas_pagadas','fecha_proximo_pago','valor_cuota','cuotas_totales','olvidado'];
+const SNAP_PAGO=['fecha_pago','veces_pagadas','pagado','ultimo_pago','monto','olvidado'];
+function snap(r,keys){const o={};keys.forEach(k=>o[k]=r[k]??null);return o;}
 
 // Pagar una cuota (o registrar un pago a un préstamo sin cuotas fijas)
 function openPagoCredito(id){
@@ -690,16 +747,18 @@ async function savePagoCredito(e){
   const interes=Math.max(0,Math.min(ci.saldo*ci.r,monto-seguro));
   const capital=Math.max(0,Math.min(ci.saldo,monto-seguro-interes));
   const nuevoSaldo=Math.round(Math.max(0,ci.saldo-capital));
+  const histId=DB_API.uuid();
   const changes={
     saldo_pendiente:nuevoSaldo,
-    historial:[...(c.historial||[]),{id:DB_API.uuid(),fecha,tipo:'cuota',monto,interes:Math.round(interes),capital:Math.round(capital),seguro}],
+    historial:[...(c.historial||[]),{id:histId,fecha,tipo:'cuota',monto,interes:Math.round(interes),capital:Math.round(capital),seguro,antes:snap(c,SNAP_CREDITO)}],
     olvidado:null,
   };
   if(ci.conPlan)changes.cuotas_pagadas=ci.pagadas+1;
   if(nuevoSaldo>0&&c.fecha_proximo_pago)changes.fecha_proximo_pago=addMonths(c.fecha_proximo_pago,1,ci.dia);
   await dbUpdate('creditos',c.id,changes);
   await dbPut(ci.meDeben?'ingresos':'gastos',{fecha,descripcion:`${ci.meDeben?'Pago de':'Cuota:'} ${c.nombre||c.entidad||'crédito'}`,
-    monto,categoria:ci.meDeben?'Préstamo':(ci.esPersona?'Préstamo':'Cuota'),forma_pago:f.forma_pago.value});
+    monto,categoria:ci.meDeben?'Préstamo':(ci.esPersona?'Préstamo':'Cuota'),forma_pago:f.forma_pago.value,
+    origen:{seccion:'creditos',id:c.id,hist:histId}});
   closeSheet();
   toast(nuevoSaldo>0?`✅ Registrado · Saldo: ${fmt(nuevoSaldo)}`:'🎉 ¡Crédito saldado!');
   render(currentView);
@@ -784,9 +843,10 @@ async function saveAbono(e){
   if(!confirm(`¿Aplicar abono de ${fmt(s.A)}? Quedará registrado en ${s.ci.meDeben?'Ingresos':'Gastos'}.`))return;
   const fecha=f.fecha.value||hoyLocal();
   const modo=f.modo?.value||'plazo';
+  const histId=DB_API.uuid();
   const changes={
     saldo_pendiente:Math.round(s.S2),
-    historial:[...(c.historial||[]),{id:DB_API.uuid(),fecha,tipo:'abono',modo,monto:s.A,capital:s.A,interes:0}],
+    historial:[...(c.historial||[]),{id:histId,fecha,tipo:'abono',modo,monto:s.A,capital:s.A,interes:0,antes:snap(c,SNAP_CREDITO)}],
   };
   if(s.plazo){
     if(modo==='cuota')changes.valor_cuota=Math.round(s.nuevaCuota);
@@ -794,7 +854,8 @@ async function saveAbono(e){
   }
   await dbUpdate('creditos',c.id,changes);
   await dbPut(s.ci.meDeben?'ingresos':'gastos',{fecha,descripcion:`Abono: ${c.nombre||c.entidad||'crédito'}`,
-    monto:s.A,categoria:s.ci.meDeben?'Préstamo':'Abono crédito',forma_pago:'Transferencia'});
+    monto:s.A,categoria:s.ci.meDeben?'Préstamo':'Abono crédito',forma_pago:'Transferencia',
+    origen:{seccion:'creditos',id:c.id,hist:histId}});
   closeSheet();toast(`✅ Abono aplicado · Saldo: ${fmt(s.S2)}`);render(currentView);
 }
 
@@ -941,12 +1002,14 @@ async function savePagoProgramado(e){
   const p=DB.pagos_programados.find(x=>x.id===editId); if(!p)return closeSheet();
   const monto=parseMoney(f.monto.value), fecha=f.fecha.value||hoyLocal();
   const ch=avanzarPago(p,true);
+  const histId=DB_API.uuid();
   ch.ultimo_pago=fecha;
-  ch.historial=[...(p.historial||[]),{fecha,monto,correspondia:p.fecha_pago}];
+  ch.historial=[...(p.historial||[]),{id:histId,fecha,monto,correspondia:p.fecha_pago,antes:snap(p,SNAP_PAGO)}];
   if(p.tipo_monto==='Variable')ch.monto=monto; // la próxima vez sugiere el último valor
   await dbUpdate('pagos_programados',p.id,ch);
   await dbPut('gastos',{fecha,descripcion:p.descripcion||'Pago programado',monto,
-    categoria:p.categoria||'Otro',forma_pago:f.forma_pago.value});
+    categoria:p.categoria||'Otro',forma_pago:f.forma_pago.value,
+    origen:{seccion:'pagos_programados',id:p.id,hist:histId}});
   closeSheet();toast(ch.pagado==='Si'?'✅ Pagado · ya no se repite':'✅ Pago registrado en Gastos');render(currentView);
 }
 
@@ -1223,6 +1286,24 @@ function editRow(section,id){
 }
 
 async function deleteRow(section,id){
+  const row=(DB[section]||[]).find(r=>r.id===id);
+  const o=row?.origen;
+  const padre=o&&DB[o.seccion]?DB[o.seccion].find(r=>r.id===o.id):null;
+  if(padre){
+    const hist=padre.historial||[];
+    const ultimo=hist[hist.length-1];
+    const nombre=padre.nombre||padre.descripcion||padre.entidad||'el registro';
+    if(ultimo&&ultimo.id===o.hist&&ultimo.antes){
+      if(!confirm(`Este movimiento es un pago de "${nombre}". ¿Eliminarlo y deshacer el pago? El saldo, las cuotas y la fecha vuelven a como estaban.`))return;
+      await DB_API.put(o.seccion,{...padre,...ultimo.antes,historial:hist.slice(0,-1)});
+      await dbDelete(section,id);
+      toast('↩️ Pago deshecho');render(currentView);return;
+    }
+    if(!confirm(`Este movimiento es un pago de "${nombre}", pero después hubo otros pagos, así que no se puede deshacer automáticamente. ¿Eliminar solo el movimiento? Revisa luego el saldo de "${nombre}".`))return;
+    await DB_API.put(o.seccion,{...padre,historial:hist.filter(h=>h.id!==o.hist)});
+    await dbDelete(section,id);
+    toast('🗑️ Eliminado');render(currentView);return;
+  }
   if(!confirm('¿Eliminar este registro?'))return;
   await dbDelete(section,id);
   toast('🗑️ Eliminado');render(currentView);
