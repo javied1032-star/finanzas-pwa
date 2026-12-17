@@ -2,6 +2,6 @@
 // la seguridad la dan las políticas RLS de la tabla, que solo dejan ver los datos propios.
 // Si se dejan vacías, la app funciona solo en este dispositivo, sin cuenta ni sincronización.
 window.FINANZAS_CONFIG = {
-  supabaseUrl: '',
-  supabaseKey: ''
+  supabaseUrl: 'https://zkffggqgitgsldxllavc.supabase.co',
+  supabaseKey: 'sb_publishable_DyJMlvZEql2EUO2AAEMUqA_zc41WMOB'
 };
