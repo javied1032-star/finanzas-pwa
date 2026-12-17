@@ -405,3 +405,12 @@ input,select{font-family:inherit;}
 .cash-foot{grid-column:1/-1;font-size:10px;color:var(--text-3);text-align:center;}
 .check-row{display:flex;align-items:flex-start;gap:8px;font-size:12px;color:var(--text-2);margin:12px 2px 0;}
 .check-row input{margin-top:2px;width:16px;height:16px;accent-color:var(--blue);}
+.ai-card{background:linear-gradient(135deg,var(--indigo-l),var(--blue-l));border-radius:var(--r-lg);padding:14px 16px;margin-bottom:14px;}
+.ai-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;}
+.ai-title{font-weight:800;font-size:15px;}
+.ai-sub{font-size:11px;color:var(--text-2);}
+.ai-body{font-size:13px;line-height:1.55;margin-top:8px;}
+.ai-body ul{padding-left:18px;display:flex;flex-direction:column;gap:4px;}
+.ai-body p{margin:6px 0;}
+.ai-err{font-size:12px;color:var(--red);margin-top:8px;}
+.ai-card .btn svg{width:14px;height:14px;}

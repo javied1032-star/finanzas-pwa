@@ -1,5 +1,5 @@
 // Cambia VERSION en cada publicación para que los teléfonos reciban la nueva versión.
-const VERSION = 'misfinanzas-v2.1.0';
+const VERSION = 'misfinanzas-v2.2.0';
 const ASSETS = [
   './', './index.html', './styles.css', './app.js', './db.js', './config.js', './manifest.json',
   './icon-192.png', './icon-512.png', './icon-512-maskable.png',

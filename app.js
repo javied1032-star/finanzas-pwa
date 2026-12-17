@@ -35,7 +35,7 @@ async function start() {
   }
   started = true;
   notificarPendientes();
-  if (DB_API.enabled) await syncAndRefresh();
+  if (DB_API.enabled) { await syncAndRefresh(); cargarResumen(); }
 }
 
 async function syncAndRefresh() {
@@ -313,6 +313,7 @@ function renderDashboard() {
       <div class="stat-card"><div class="stat-icon red">💳</div><div class="stat-label">Deuda</div><div class="stat-value red">${fmt(deuda)}</div></div>
     </div>
     ${alerts.map(alertHTML).join('')}
+    ${DB_API.enabled?'<div id="ai-card" class="ai-card"></div>':''}
     ${hasData?`
       <div class="charts-grid">
         <div class="chart-card"><div class="chart-title">Ingresos vs Gastos</div><canvas id="ch-bars"></canvas></div>
@@ -324,6 +325,67 @@ function renderDashboard() {
       :emptyState('📋','Sin movimientos aún','Registra tu primer ingreso o gasto.','Registrar','openTypePicker()')}
   `;
   if(hasData) setTimeout(()=>{drawBars();drawDonut();},50);
+  pintarResumen();
+}
+
+// ── RESUMEN SEMANAL CON IA (DeepSeek vía la función "resumen-semanal" de Supabase) ──
+let resumenIA=JSON.parse(localStorage.getItem('resumen-ia')||'null'), resumenCargando=false, resumenError='';
+function mdSimple(t){
+  const lineas=esc(t).replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>').split(/\n+/).map(l=>l.trim()).filter(Boolean);
+  let html='',enLista=false;
+  for(const l of lineas){
+    const m=l.match(/^(?:[-*•]|\d+\.)\s+(.*)$/);
+    if(m){if(!enLista){html+='<ul>';enLista=true;}html+=`<li>${m[1]}</li>`;}
+    else{if(enLista){html+='</ul>';enLista=false;}html+=`<p>${l.replace(/^#+\s*/,'')}</p>`;}
+  }
+  return html+(enLista?'</ul>':'');
+}
+function pintarResumen(){
+  const el=document.getElementById('ai-card'); if(!el)return;
+  const r=resumenIA;
+  el.innerHTML=`
+    <div class="ai-head">
+      <div><div class="ai-title">🤖 Resumen semanal</div>
+        <div class="ai-sub">${r?`Semana del ${fmtDateShort(r.desde)} al ${fmtDate(r.hasta)}`:'Análisis de tus gastos con IA'}</div></div>
+      <button class="btn btn-gray btn-sm" onclick="generarResumen(true)" ${resumenCargando?'disabled':''}><i data-lucide="refresh-cw"></i>${resumenCargando?' Analizando…':''}</button>
+    </div>
+    ${resumenError?`<div class="ai-err">${esc(resumenError)}</div>`:''}
+    ${r?`<div class="ai-body">${mdSimple(r.texto)}</div>`
+      :(!resumenCargando&&!resumenError?'<div class="ai-sub">Pulsa el botón para generar el primer resumen. Después se genera solo cada semana.</div>':'')}`;
+  lucide.createIcons();
+}
+async function cargarResumen(){
+  if(!DB_API.enabled||!navigator.onLine)return;
+  const {data,error}=await DB_API.client.from('resumenes').select('id,desde,hasta,texto,creado').order('creado',{ascending:false}).limit(1);
+  if(error)return;
+  resumenIA=data[0]||null;
+  localStorage.setItem('resumen-ia',JSON.stringify(resumenIA));
+  pintarResumen();
+  // Automático: uno por semana, al abrir la app, si hay gastos registrados
+  const hoy=hoyLocal();
+  const viejo=!resumenIA||daysUntil(resumenIA.hasta)<=-7;
+  if(viejo&&DB.gastos.length&&localStorage.getItem('resumen-intento')!==hoy){
+    localStorage.setItem('resumen-intento',hoy);
+    generarResumen(false);
+  }
+}
+async function generarResumen(manual){
+  if(resumenCargando)return;
+  if(!navigator.onLine){toast('Sin conexión','err');return;}
+  resumenCargando=true;resumenError='';pintarResumen();
+  try{
+    await DB_API.sync();
+    const {data,error}=await DB_API.client.functions.invoke('resumen-semanal',{body:{hasta:hoyLocal()}});
+    if(error){
+      let msg=error.message;
+      try{const j=await error.context.json();if(j.error)msg=j.error;}catch(e){}
+      throw new Error(msg);
+    }
+    if(data?.error)throw new Error(data.error);
+    resumenIA=data;localStorage.setItem('resumen-ia',JSON.stringify(data));
+    if(manual)toast('🤖 Resumen listo');
+  }catch(e){resumenError='No se pudo generar el resumen: '+(e.message||e);}
+  finally{resumenCargando=false;pintarResumen();}
 }
 
 // Caja: lo que tienes hoy y lo que falta pagar hasta fin de mes (pagos fijos y cuotas aún no pagados)
@@ -1336,6 +1398,10 @@ async function openAjustes(){
           :`<button class="btn btn-gray btn-full" onclick="activarNotificaciones()"><i data-lucide="bell"></i> Activar notificaciones</button>`}
         <button class="btn btn-blue btn-full" onclick="exportarCalendario()"><i data-lucide="calendar-plus"></i> Agregar pagos al calendario</button>
       </div>
+      ${DB_API.enabled?`<div class="settings-group">
+        <div class="settings-h">Resumen con IA</div>
+        <div class="amort-footer">Cada semana se envían a DeepSeek los totales por categoría, tus 5 gastos más grandes, los pagos próximos y el saldo de tus deudas para escribir el resumen. No se envía tu correo ni tu nombre.</div>
+      </div>`:''}
       <div class="settings-group">
         <div class="settings-h">Copias de seguridad</div>
         <button class="btn btn-gray btn-full" onclick="exportarBackup()"><i data-lucide="download"></i> Descargar copia (JSON)</button>
@@ -1361,6 +1427,7 @@ async function cerrarSesion(){
   if(!confirm('¿Cerrar sesión? Los datos se borran de este dispositivo pero quedan guardados en tu cuenta.'))return;
   closeSheet();
   await DB_API.signOut();
+  localStorage.removeItem('resumen-ia');resumenIA=null;
   DB={ ingresos:[], gastos:[], ahorros:[], inversiones:[], creditos:[], pagos_programados:[] };
   showLogin();
 }
