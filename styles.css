@@ -414,3 +414,19 @@ input,select{font-family:inherit;}
 .ai-body p{margin:6px 0;}
 .ai-err{font-size:12px;color:var(--red);margin-top:8px;}
 .ai-card .btn svg{width:14px;height:14px;}
+/* Pendientes por mes */
+.mes-list{display:flex;flex-direction:column;gap:8px;}
+.mes-card{background:var(--surface);border-radius:var(--r-lg);box-shadow:var(--sh-sm);overflow:hidden;}
+.mes-card summary{display:flex;align-items:center;gap:8px;padding:12px 14px;cursor:pointer;list-style:none;}
+.mes-card summary::-webkit-details-marker{display:none;}
+.mes-card summary::after{content:'›';font-size:18px;color:var(--text-2);transition:transform .2s;}
+.mes-card[open] summary::after{transform:rotate(90deg);}
+.mes-head{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;}
+.mes-name{font-weight:700;font-size:14px;}
+.mes-info{font-size:11px;color:var(--text-2);}
+.mes-total{font-size:15px;}
+.mes-item{display:flex;align-items:center;gap:10px;padding:9px 14px;border-top:1px solid var(--border,#eee);font-size:13px;}
+.mes-item-name{flex:1;min-width:0;line-height:1.25;}
+.mes-item-name small{color:var(--text-2);font-size:11px;}
+.mes-item-monto{font-weight:700;white-space:nowrap;}
+.mes-item-pad{width:58px;flex-shrink:0;}

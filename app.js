@@ -1122,6 +1122,7 @@ function openTablaCredito(id){
   const c=DB.creditos.find(x=>x.id===id); if(!c)return;
   const ci=creditInfo(c);
   const hist=[...(c.historial||[])].sort((a,b)=>b.fecha.localeCompare(a.fecha));
+  const ult=(c.historial||[])[(c.historial||[]).length-1], ultimoId=ult&&ult.antes?ult.id:null;
   document.getElementById('sheet-body').innerHTML=`
     <div class="sheet-title">📋 ${esc(c.nombre||'Crédito')}</div>
     <div class="sheet-sub">Saldo ${fmt(ci.saldo)}${ci.fin?` · terminas ${fmtDate(ci.fin)}`:''}</div>
@@ -1133,11 +1134,80 @@ function openTablaCredito(id){
     </table></div>`:'<div class="amort-footer">Sin cuotas fijas: registra los pagos cuando los hagas.</div>'}
     <div class="section-title mt-20">Historial</div>
     ${hist.length?`<div class="table-wrap"><table class="amort-table">
-      <thead><tr><th>Fecha</th><th>Tipo</th><th>Valor</th><th>Interés</th><th>Capital</th></tr></thead>
-      <tbody>${hist.map(h=>`<tr><td>${fmtDate(h.fecha)}</td><td>${h.tipo==='abono'?'Abono':'Cuota'}</td><td>${fmt(h.monto)}</td><td>${fmt(h.interes)}</td><td>${fmt(h.capital)}</td></tr>`).join('')}</tbody>
-    </table></div>`:'<div class="amort-footer">Todavía no hay pagos registrados aquí.</div>'}
+      <thead><tr><th>Fecha</th><th>Tipo</th><th>Valor</th><th>Interés</th><th>Capital</th><th></th></tr></thead>
+      <tbody>${hist.map(h=>`<tr><td>${fmtDate(h.fecha)}</td><td>${h.tipo==='abono'?'Abono':'Cuota'}</td><td>${fmt(h.monto)}</td><td>${fmt(h.interes)}</td><td>${fmt(h.capital)}</td>
+        <td>${ultimoId&&h.id===ultimoId?`<button class="btn btn-gray btn-sm" onclick="deshacerUltimoPago('creditos','${c.id}')">↩️ Deshacer</button>`:''}</td></tr>`).join('')}</tbody>
+    </table></div>
+    <div class="amort-footer">¿Marcaste una cuota como pagada por error? Pulsa "Deshacer" en la más reciente: se borra el gasto y el saldo, las cuotas y la fecha vuelven a como estaban.</div>`:'<div class="amort-footer">Todavía no hay pagos registrados aquí.</div>'}
     <div class="form-actions"><button type="button" class="btn btn-gray btn-full" onclick="closeSheet()">Cerrar</button></div>`;
   document.getElementById('overlay').classList.remove('hidden');
+}
+
+// ── PENDIENTES POR MES ─────────────────────────────────────────
+// Todo lo que falta pagar (pagos fijos y cuotas de créditos), agrupado por mes. Lo vencido se suma al mes actual.
+const MESES_PENDIENTES=6;
+function pendientesPorMes(meses=MESES_PENDIENTES){
+  const hoy=new Date(), mes0=monthKey(hoy);
+  const fin=isoLocal(new Date(hoy.getFullYear(),hoy.getMonth()+meses,0));
+  const items=[];
+  DB.pagos_programados.forEach(p=>{
+    if(p.pagado==='Si'||!p.fecha_pago)return;
+    let f=p.fecha_pago, veces=parseInt(p.veces_pagadas)||0, guard=0;
+    while(f&&f<=fin&&guard++<200){
+      if(p.duracion==='Hasta una fecha'&&p.fecha_fin&&f>p.fecha_fin)break;
+      if(p.duracion==='Un número de pagos'&&parseInt(p.veces_total)&&veces>=parseInt(p.veces_total))break;
+      items.push({fecha:f,nombre:p.descripcion||'Pago',monto:parseFloat(p.monto)||0,aprox:p.tipo_monto==='Variable',
+        icono:catIcon(p.categoria),primero:f===p.fecha_pago,accion:`openPagoProgramado('${p.id}')`});
+      veces++;
+      if(p.recurrencia==='Única vez'||!p.recurrencia)break;
+      f=siguienteFecha(f,p.recurrencia,p.dia_ancla||diaDe(p.fecha_pago));
+    }
+  });
+  DB.creditos.forEach(c=>{
+    const ci=creditInfo(c);
+    if(ci.meDeben||ci.saldo<=0||!c.fecha_proximo_pago)return;
+    const nombre=ci.esPersona&&c.entidad?c.entidad:(c.nombre||'Crédito');
+    if(ci.conPlan&&ci.plan.filas.length){
+      ci.plan.filas.forEach(fl=>{ if(fl.fecha&&fl.fecha<=fin)
+        items.push({fecha:fl.fecha,nombre:`Cuota ${ci.pagadas+fl.n}${ci.nTot?'/'+ci.nTot:''} · ${nombre}`,monto:Math.round(fl.cuota+ci.seguro),
+          icono:'💳',primero:fl.n===1,accion:`openPagoCredito('${c.id}')`}); });
+    } else if(c.fecha_proximo_pago<=fin){
+      items.push({fecha:c.fecha_proximo_pago,nombre:`Deuda · ${nombre}`,monto:Math.round(ci.saldo),icono:'🤝',primero:true,accion:`openPagoCredito('${c.id}')`});
+    }
+  });
+  const grupos={};
+  items.forEach(it=>{
+    it.vencido=it.fecha<hoyLocal();
+    const k=it.fecha.slice(0,7)<mes0?mes0:it.fecha.slice(0,7);
+    (grupos[k]=grupos[k]||{mes:k,items:[],total:0}).items.push(it);
+    grupos[k].total+=it.monto;
+  });
+  return Object.values(grupos).sort((a,b)=>a.mes.localeCompare(b.mes))
+    .map(g=>({...g,items:g.items.sort((a,b)=>a.fecha.localeCompare(b.fecha))}));
+}
+
+function renderPendientesMes(){
+  const grupos=pendientesPorMes();
+  if(!grupos.length)return '';
+  const mes0=monthKey(new Date());
+  return `<div class="section-title">Lo que falta pagar por mes</div>
+    <div class="mes-list">${grupos.map(g=>{
+      const [y,m]=g.mes.split('-').map(Number);
+      const nombre=monthLabel(new Date(y,m-1,1));
+      const venc=g.items.filter(i=>i.vencido).length;
+      return `<details class="mes-card"${g.mes===mes0?' open':''}>
+        <summary><span class="mes-head"><span class="mes-name">${g.mes===mes0?'Este mes · '+esc(nombre):esc(nombre.charAt(0).toUpperCase()+nombre.slice(1))}</span>
+          <span class="mes-info">${g.items.length} pago${g.items.length===1?'':'s'}${venc?` · <span style="color:var(--red)">${venc} vencido${venc===1?'':'s'}</span>`:''}</span></span>
+          <strong class="mes-total">${fmt(g.total)}</strong></summary>
+        ${g.items.map(i=>`<div class="mes-item">
+          <span>${i.icono}</span>
+          <span class="mes-item-name">${esc(i.nombre)}<br><small${i.vencido?' style="color:var(--red)"':''}>${i.vencido?'Vencido · ':''}${fmtDateShort(i.fecha)}</small></span>
+          <span class="mes-item-monto">${i.aprox?'≈':''}${fmt(i.monto)}</span>
+          ${i.primero?`<button class="btn btn-green btn-sm" onclick="${i.accion}">Pagar</button>`:'<span class="mes-item-pad"></span>'}
+        </div>`).join('')}
+      </details>`;}).join('')}</div>
+    <div class="amort-footer">Incluye pagos fijos y cuotas de créditos de los próximos ${MESES_PENDIENTES} meses. Lo vencido aparece en este mes. Los pagos variables (≈) usan el último valor.</div>
+    <div class="section-title mt-20">Todos los pagos fijos</div>`;
 }
 
 // ── PAGOS PROGRAMADOS ──────────────────────────────────────────
@@ -1159,7 +1229,8 @@ function renderPagos(){
   const activos=DB.pagos_programados.filter(p=>p.pagado!=='Si');
   const pronto=activos.filter(p=>{const d=daysUntil(p.fecha_pago);return d!==null&&d<=DIAS_AVISO;});
   const mesActual=monthKey(new Date());
-  const delMes=activos.filter(p=>(p.fecha_pago||'')<=mesActual+'-31');
+  const pend=pendientesPorMes(1);
+  const faltaMes=pend.length?pend[0].total:0;
   const lista=[...DB.pagos_programados].sort((a,b)=>{
     const ea=pagoEstado(a),eb=pagoEstado(b);
     return ea.orden-eb.orden||(a.fecha_pago||'').localeCompare(b.fecha_pago||'');
@@ -1170,10 +1241,11 @@ function renderPagos(){
         <div class="page-title">Pagos</div>
         <div class="page-sub">${pronto.length>0
           ?`${pronto.length} por pagar pronto · <strong style="color:var(--red)">${fmt(sum(pronto,'monto'))}</strong>`
-          :'✅ Nada urgente'}${delMes.length?` · falta este mes ${fmt(sum(delMes,'monto'))}`:''}</div>
+          :'✅ Nada urgente'}${faltaMes?` · falta este mes ${fmt(faltaMes)}`:''}</div>
       </div>
       <button class="btn btn-blue btn-sm" onclick="openSheet('pagos_programados')"><i data-lucide="plus"></i></button>
     </div>
+    ${renderPendientesMes()}
     ${lista.length
       ?`<div class="pay-list">${lista.map(payItem).join('')}</div>`
       :emptyState('📅','Sin pagos programados',
@@ -1206,6 +1278,7 @@ function payItem(p){
         <div class="pay-amount">${p.tipo_monto==='Variable'?'≈':''}${fmt(p.monto)}</div>
       </div>
       <div style="display:flex;gap:6px">
+        ${(p.historial||[]).length?`<button class="tx-btn edit" onclick="openHistorialPago('${p.id}')" title="Historial y deshacer"><i data-lucide="history"></i></button>`:''}
         <button class="tx-btn edit" onclick="editRow('pagos_programados','${p.id}')" title="Editar"><i data-lucide="pencil"></i></button>
         <button class="tx-btn" onclick="deleteRow('pagos_programados','${p.id}')" title="Eliminar"><i data-lucide="trash-2"></i></button>
       ${terminado?'':`
@@ -1533,6 +1606,41 @@ async function dbUpdate(section, id, changes) {
   await DB_API.put(section, { ...existing, ...changes });
   DB = await DB_API.loadAllData();
 }
+// Deshace el último pago de un crédito o pago fijo: devuelve saldo, cuotas y fecha a como estaban
+// y borra el gasto/ingreso que ese pago había creado (si todavía existe).
+async function deshacerUltimoPago(seccion, id){
+  const padre=(DB[seccion]||[]).find(r=>r.id===id); if(!padre)return;
+  const hist=padre.historial||[], ultimo=hist[hist.length-1];
+  if(!ultimo||!ultimo.antes){toast('No hay un pago para deshacer','err');return;}
+  const nombre=padre.nombre||padre.descripcion||padre.entidad||'este registro';
+  const mov=['gastos','ingresos'].map(sec=>({sec,row:(DB[sec]||[]).find(r=>r.origen&&r.origen.hist===ultimo.id)})).find(x=>x.row);
+  if(!confirm(`¿Marcar como NO pagado el ${ultimo.tipo==='abono'?'abono':'pago'} de ${fmt(ultimo.monto)} del ${fmtDate(ultimo.fecha)} en "${nombre}"?\n\n`+
+    `${mov?`Se borra el ${mov.sec==='gastos'?'gasto':'ingreso'} que creó, así que el dinero vuelve a tu disponible, y `:''}`+
+    `${seccion==='creditos'?'el saldo, las cuotas y la fecha':'la fecha del pago'} vuelven a como estaban.`))return;
+  await DB_API.put(seccion,{...padre,...ultimo.antes,historial:hist.slice(0,-1)});
+  if(mov)await DB_API.remove(mov.sec,mov.row.id);
+  DB=await DB_API.loadAllData();
+  closeSheet();toast('↩️ Pago deshecho');render(currentView);
+}
+
+// Historial de un pago fijo, con opción de deshacer el último
+function openHistorialPago(id){
+  const p=DB.pagos_programados.find(x=>x.id===id); if(!p)return;
+  const hist=[...(p.historial||[])].reverse();
+  document.getElementById('sheet-body').innerHTML=`
+    <div class="sheet-title">🧾 ${esc(p.descripcion||'Pago')}</div>
+    <div class="sheet-sub">${esc(duracionTexto(p))}${p.pagado==='Si'?' · terminado':` · próximo ${fmtDate(p.fecha_pago)}`}</div>
+    ${hist.length?`<div class="table-wrap"><table class="amort-table">
+      <thead><tr><th>Pagado el</th><th>Correspondía</th><th>Valor</th><th></th></tr></thead>
+      <tbody>${hist.map((h,i)=>`<tr><td>${fmtDate(h.fecha)}</td><td>${fmtDate(h.correspondia)}</td><td>${fmt(h.monto)}</td>
+        <td>${i===0&&h.antes?`<button class="btn btn-gray btn-sm" onclick="deshacerUltimoPago('pagos_programados','${p.id}')">↩️ Deshacer</button>`:''}</td></tr>`).join('')}</tbody>
+    </table></div>
+    <div class="amort-footer">¿Lo marcaste pagado por error? Pulsa "Deshacer" en el más reciente: se borra el gasto y vuelve a quedar pendiente. Para corregir uno más antiguo, deshaz primero los siguientes.</div>`
+    :'<div class="amort-footer">Todavía no hay pagos registrados.</div>'}
+    <div class="form-actions"><button type="button" class="btn btn-gray btn-full" onclick="closeSheet()">Cerrar</button></div>`;
+  document.getElementById('overlay').classList.remove('hidden');
+}
+
 async function dbDelete(section, id) {
   await DB_API.remove(section, id);
   DB = await DB_API.loadAllData();
