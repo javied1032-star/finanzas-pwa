@@ -729,8 +729,10 @@ function txItem(r, tipo, showActions=false){
 // ── CRÉDITOS Y PRÉSTAMOS ───────────────────────────────────────
 function renderCreditos(){
   const el=document.getElementById('view-creditos');
-  const debo=DB.creditos.filter(c=>c.direccion!=='Me deben');
-  const meDeben=DB.creditos.filter(c=>c.direccion==='Me deben');
+  const saldados=DB.creditos.filter(c=>creditInfo(c).saldo<=0);
+  const vivos=DB.creditos.filter(c=>creditInfo(c).saldo>0);
+  const debo=vivos.filter(c=>c.direccion!=='Me deben');
+  const meDeben=vivos.filter(c=>c.direccion==='Me deben');
   const totalDeuda=debo.reduce((a,c)=>a+creditInfo(c).saldo,0);
   const totalCobrar=meDeben.reduce((a,c)=>a+creditInfo(c).saldo,0);
   el.innerHTML=`
@@ -742,7 +744,10 @@ function renderCreditos(){
     </div>
     ${DB.creditos.length?`
       ${debo.length?`<div class="credit-list">${debo.map(creditCard).join('')}</div>`:''}
-      ${meDeben.length?`<div class="section-title mt-20">🤝 Me deben</div><div class="credit-list">${meDeben.map(creditCard).join('')}</div>`:''}`
+      ${meDeben.length?`<div class="section-title mt-20">🤝 Me deben</div><div class="credit-list">${meDeben.map(creditCard).join('')}</div>`:''}
+      ${!vivos.length?'<div class="amort-footer">🎉 No tienes créditos con saldo pendiente.</div>':''}
+      ${saldados.length?`<details class="pagados-box mt-20"><summary>✅ Créditos pagados (${saldados.length})</summary>
+        <div class="credit-list">${saldados.map(creditCard).join('')}</div></details>`:''}`
       :emptyState('💳','Sin créditos ni préstamos','Agrega créditos de bancos o préstamos\ncon amigos y familia.','Agregar',"openSheet('creditos')")}
   `;
 }
@@ -1210,6 +1215,17 @@ function renderPendientesMes(){
     <div class="section-title mt-20">Todos los pagos fijos</div>`;
 }
 
+// Pagos realizados en un mes (pagos fijos y cuotas/abonos de créditos que debo), según su historial
+function pagosHechosMes(mes){
+  const out=[];
+  DB.pagos_programados.forEach(p=>(p.historial||[]).forEach(h=>{ if((h.fecha||'').startsWith(mes))
+    out.push({fecha:h.fecha,nombre:p.descripcion||'Pago',monto:parseFloat(h.monto)||0,icono:catIcon(p.categoria)}); }));
+  DB.creditos.forEach(c=>{ if(c.direccion==='Me deben')return;
+    (c.historial||[]).forEach(h=>{ if((h.fecha||'').startsWith(mes))
+      out.push({fecha:h.fecha,nombre:`${h.tipo==='abono'?'Abono':'Cuota'} · ${c.nombre||c.entidad||'Crédito'}`,monto:parseFloat(h.monto)||0,icono:'💳'}); }); });
+  return out.sort((a,b)=>b.fecha.localeCompare(a.fecha));
+}
+
 // ── PAGOS PROGRAMADOS ──────────────────────────────────────────
 function pagoEstado(p){
   if(p.pagado==='Si')return{cls:'gray',label:'Terminado',orden:3};
@@ -1235,6 +1251,10 @@ function renderPagos(){
     const ea=pagoEstado(a),eb=pagoEstado(b);
     return ea.orden-eb.orden||(a.fecha_pago||'').localeCompare(b.fecha_pago||'');
   });
+  // Lo ya pagado (terminados o pagados este mes sin otro pago cerca) va a una sección plegada
+  const yaPagado=p=>p.pagado==='Si'||pagoEstado(p).cls==='paid';
+  const pendLista=lista.filter(p=>!yaPagado(p)), pagLista=lista.filter(yaPagado);
+  const hechos=pagosHechosMes(mesActual);
   el.innerHTML=`
     <div class="page-header">
       <div>
@@ -1247,7 +1267,13 @@ function renderPagos(){
     </div>
     ${renderPendientesMes()}
     ${lista.length
-      ?`<div class="pay-list">${lista.map(payItem).join('')}</div>`
+      ?`${pendLista.length?`<div class="pay-list">${pendLista.map(payItem).join('')}</div>`:'<div class="amort-footer">✅ No hay pagos fijos pendientes.</div>'}
+        ${hechos.length||pagLista.length?`<details class="pagados-box mt-20"><summary>✅ Pagados (${hechos.length} este mes · ${fmt(sum(hechos,'monto'))})</summary>
+          ${hechos.length?`<div class="mes-card" style="box-shadow:none">${hechos.map(h=>`<div class="mes-item">
+            <span>${h.icono}</span><span class="mes-item-name">${esc(h.nombre)}<br><small>${fmtDateShort(h.fecha)}</small></span>
+            <span class="mes-item-monto">${fmt(h.monto)}</span></div>`).join('')}</div>`:''}
+          ${pagLista.length?`<div class="section-title mt-20" style="font-size:13px">Al día o terminados</div><div class="pay-list">${pagLista.map(x=>payItem(x,true)).join('')}</div>`:''}
+        </details>`:''}`
       :emptyState('📅','Sin pagos programados',
           'Agrega arriendo, mercado, servicios,\nsuscripciones o cualquier pago que se repita.',
           'Programar',"openSheet('pagos_programados')")}
@@ -1261,13 +1287,14 @@ function duracionTexto(p){
   return `${p.recurrencia} · siempre`;
 }
 
-function payItem(p){
-  const est=pagoEstado(p), terminado=p.pagado==='Si';
-  return`<div class="pay-item${terminado?' done':''}">
+function payItem(p,compacto){
+  const est=pagoEstado(p), terminado=p.pagado==='Si'||!!compacto;
+  const fin=p.pagado==='Si';
+  return`<div class="pay-item${fin?' done':''}">
     <div class="pay-ico">${catIcon(p.categoria)}</div>
     <div class="pay-info">
       <div class="pay-name">${esc(p.descripcion||'Pago')}</div>
-      <div class="pay-date">${terminado?'':fmtDateShort(p.fecha_pago)+' · '}${esc(duracionTexto(p))}
+      <div class="pay-date">${fin?'':(compacto?'Próximo ':'')+fmtDateShort(p.fecha_pago)+' · '}${esc(duracionTexto(p))}
         ${p.ultimo_pago?`· <span style="color:var(--green);font-size:10px">Último: ${fmtDateShort(p.ultimo_pago)}</span>`:''}
         ${p.olvidado&&p.olvidado===p.fecha_pago?` · <span style="font-size:10px" title="Aviso olvidado">🔕</span>`:''}
       </div>

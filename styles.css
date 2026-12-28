@@ -430,3 +430,10 @@ input,select{font-family:inherit;}
 .mes-item-name small{color:var(--text-2);font-size:11px;}
 .mes-item-monto{font-weight:700;white-space:nowrap;}
 .mes-item-pad{width:58px;flex-shrink:0;}
+/* Secciones plegadas de pagados */
+.pagados-box{background:var(--surface);border-radius:var(--r-lg);box-shadow:var(--sh-sm);padding:4px 4px 8px;}
+.pagados-box>summary{margin:0 10px;}
+.pagados-box>summary{font-weight:700;font-size:14px;padding:10px 2px 6px;cursor:pointer;list-style:none;color:var(--text-2);}
+.pagados-box>summary::-webkit-details-marker{display:none;}
+.pagados-box>summary::after{content:' ›';}
+.pagados-box[open]>summary::after{content:' ⌄';}
